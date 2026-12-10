@@ -328,6 +328,12 @@ async fn eof_before_terminal_event_is_unexpected_eof() {
         .await
         .unwrap_err();
     assert_eq!(error.kind, ModelErrorKind::UnexpectedEof);
+    assert!(error.retryable);
+    assert_eq!(
+        error.diagnostics.stage,
+        oven_sdk::ErrorStage::StreamFinalize
+    );
+    assert!(error.diagnostics.bytes_received > 0);
 }
 
 #[tokio::test]

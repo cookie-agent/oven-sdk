@@ -2253,10 +2253,12 @@ impl ModelError {
     pub fn invalid_response(message: impl Into<String>) -> Self {
         Self::new(ModelErrorKind::InvalidResponse, message).with_stage(ErrorStage::StreamFinalize)
     }
-    /// Creates an unexpected-EOF error.
+    /// Creates a retryable unexpected-EOF error.
     #[must_use]
     pub fn unexpected_eof(message: impl Into<String>) -> Self {
-        Self::new(ModelErrorKind::UnexpectedEof, message).with_stage(ErrorStage::StreamFinalize)
+        Self::new(ModelErrorKind::UnexpectedEof, message)
+            .with_retryable(true)
+            .with_stage(ErrorStage::StreamFinalize)
     }
     /// Creates a retryable transport error.
     #[must_use]
@@ -5227,7 +5229,7 @@ mod tests {
                 ModelError::unexpected_eof("x"),
                 ModelErrorKind::UnexpectedEof,
                 ErrorStage::StreamFinalize,
-                false,
+                true,
             ),
             (
                 ModelError::transport("x"),
