@@ -543,6 +543,58 @@ async fn open_refusal_is_closed_without_losing_or_duplicating_content() {
 }
 
 #[tokio::test]
+async fn filtered_annotated_blank_replays_with_its_own_citation() {
+    let item = serde_json::json!({
+        "type":"message","id":"msg_blank","role":"assistant","content":[
+            {"type":"output_text","text":"answer","annotations":[]},
+            {"type":"output_text","text":" ","annotations":[{
+                "type":"url_citation","start_index":0,"end_index":1,
+                "url":"https://example.com/blank","title":"blank"
+            }]}
+        ]
+    });
+    let mut events = response_prefix();
+    events.extend([
+        ("response.output_item.added", serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_blank","role":"assistant","content":[]}})),
+        (
+            "response.output_item.done",
+            serde_json::json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        ),
+        (
+            "response.completed",
+            serde_json::json!({"type":"response.completed","response":{"output":[item]}}),
+        ),
+    ]);
+    let server = MockServer::start().await;
+    common::mount(&server, sse(events, true)).await;
+    let model = common::generic_model(&server, "opaque");
+    let mut turn = model
+        .complete(Request::new(vec![]), AbortSignal::default())
+        .await
+        .unwrap()
+        .turn;
+    let original_len = turn.message.content.len();
+    turn.message
+        .content
+        .retain(|part| !matches!(part, AssistantPart::Text(t) if t.text == " "));
+    assert_eq!(turn.message.content.len() + 1, original_len);
+    let next = model
+        .stream(
+            Request::new(vec![HistoryTurn::assistant(turn)]),
+            AbortSignal::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        next.request.replay.decisions[0].disposition,
+        oven_sdk::ReplayDisposition::Replayed
+    ));
+    let sent = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&sent.last().unwrap().body).unwrap();
+    assert_eq!(body["input"][0], item);
+}
+
+#[tokio::test]
 async fn identical_sparse_parts_consume_distinct_terminal_annotations() {
     let annotation = |title: &str| {
         serde_json::json!({

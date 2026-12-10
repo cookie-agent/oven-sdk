@@ -3007,7 +3007,7 @@ fn replay_fingerprint(items: &[JsonValue]) -> Option<String> {
         .map(Sha256::digest)
         .map(|digest| URL_SAFE_NO_PAD.encode(digest))
 }
-fn replay_semantics(items: &[JsonValue]) -> Option<JsonValue> {
+fn replay_semantics(items: &[JsonValue]) -> Option<Vec<JsonValue>> {
     let mut semantics = Vec::new();
     for item in items {
         match item.get("type")?.as_str()? {
@@ -3087,9 +3087,9 @@ fn replay_semantics(items: &[JsonValue]) -> Option<JsonValue> {
             _ => return None,
         }
     }
-    Some(JsonValue::Array(semantics))
+    Some(semantics)
 }
-fn normalized_semantics(parts: &[AssistantPart]) -> Option<JsonValue> {
+fn normalized_semantics(parts: &[AssistantPart]) -> Option<Vec<JsonValue>> {
     let mut semantics = Vec::new();
     for part in parts {
         match part {
@@ -3145,7 +3145,7 @@ fn normalized_semantics(parts: &[AssistantPart]) -> Option<JsonValue> {
             AssistantPart::File(_) | AssistantPart::ToolApproval(_) => return None,
         }
     }
-    Some(JsonValue::Array(semantics))
+    Some(semantics)
 }
 fn decode_replay<'a>(
     artifact: &'a NativeReplayArtifact,
@@ -3179,10 +3179,24 @@ fn decode_replay<'a>(
             _ => None,
         })
         .collect::<Vec<_>>();
-    if normalized_fingerprints.as_slice() != [fingerprint]
-        || replay_semantics(items)? != normalized_semantics(normalized)?
-    {
+    if normalized_fingerprints.as_slice() != [fingerprint] {
         return None;
+    }
+    let mut native = replay_semantics(items)?;
+    let expected = normalized_semantics(normalized)?;
+    if native != expected {
+        // The normalized fingerprint binds every original output item, including
+        // which text block owns each annotation. Older histories can lack all
+        // standalone blanks. Project only for comparison; replay the originals.
+        native.retain(|part| {
+            !(part["type"] == "text"
+                && part["text"]
+                    .as_str()
+                    .is_some_and(|text| !oven_sdk::is_semantic_text(text)))
+        });
+        if native != expected {
+            return None;
+        }
     }
     Some(items)
 }
