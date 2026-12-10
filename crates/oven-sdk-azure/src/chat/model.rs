@@ -216,6 +216,7 @@ async fn start_stream(
     if !settings.query.is_empty() {
         url.query_pairs_mut().extend_pairs(settings.query.iter());
     }
+    abort.observe_request_body(&encoded.body);
     let send = settings
         .client
         .post(url)

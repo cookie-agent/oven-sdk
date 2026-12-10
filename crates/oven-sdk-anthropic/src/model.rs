@@ -153,6 +153,7 @@ impl InnerModel {
             }
             let url = messages_url(&self.config.endpoint)?;
             self.authenticate(&url, &body, &mut headers, &abort).await?;
+            abort.observe_request_body(&body);
             let send = self
                 .config
                 .client

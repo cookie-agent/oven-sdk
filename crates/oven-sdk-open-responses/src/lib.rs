@@ -343,6 +343,7 @@ impl LanguageModel for OpenResponsesModel {
                 &binding,
                 &scope,
             )?;
+            abort.observe_request_body(&encoded.body);
             let send = self
                 .config
                 .client

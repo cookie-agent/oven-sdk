@@ -485,6 +485,7 @@ async fn start_stream(
             &request_value.header_context,
         )?,
     };
+    abort.observe_request_body(&encoded.body);
     let send = runtime
         .client
         .post(url)

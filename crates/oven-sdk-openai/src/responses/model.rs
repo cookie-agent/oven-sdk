@@ -312,6 +312,7 @@ impl Runtime {
         let (mut headers, mut token) = resolved;
         let mut retried = false;
         loop {
+            abort.observe_request_body(&body);
             let send = self
                 .client
                 .post(format!("{}/{path}", self.api.trim_end_matches('/')))

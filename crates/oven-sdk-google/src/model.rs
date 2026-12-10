@@ -249,6 +249,7 @@ impl GoogleModel {
                         })?,
                 );
             }
+            abort.observe_request_body(&body);
             let send = self
                 .config
                 .client

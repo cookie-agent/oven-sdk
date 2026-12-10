@@ -118,6 +118,7 @@ impl LanguageModel for AzureOpenAiResponsesModel {
             if !self.config.query.is_empty() {
                 url.query_pairs_mut().extend_pairs(self.config.query.iter());
             }
+            abort.observe_request_body(&encoded.body);
             let send = self
                 .config
                 .client
@@ -271,6 +272,7 @@ impl LanguageModel for AzureOpenAiResponsesModel {
                     ModelError::invalid_request("invalid Azure Responses compact URL")
                         .with_stage(ErrorStage::NativeContextEncode)
                 })?;
+            abort.observe_request_body(&encoded.body);
             let send = self
                 .config
                 .client

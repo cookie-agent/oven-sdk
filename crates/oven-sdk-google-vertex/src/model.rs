@@ -460,6 +460,7 @@ impl GoogleVertexModel {
                     header_value(&value, "invalid Vertex request type header")?,
                 );
             }
+            abort.observe_request_body(&body);
             let send = self
                 .config
                 .client

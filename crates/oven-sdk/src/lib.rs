@@ -3898,10 +3898,13 @@ struct AbortState {
     wakers: Mutex<Vec<Waker>>,
 }
 
+type RequestBodyObserver = dyn Fn(&[u8]) + Send + Sync;
+
 /// The read side of a small runtime-neutral cancellation primitive.
 #[derive(Clone)]
 pub struct AbortSignal {
     state: Arc<AbortState>,
+    request_body_observer: Option<Arc<RequestBodyObserver>>,
 }
 
 /// The write side paired with an [`AbortSignal`].
@@ -3921,9 +3924,32 @@ impl AbortSignal {
         (
             Self {
                 state: Arc::clone(&state),
+                request_body_observer: None,
             },
             AbortRegistration { state },
         )
+    }
+
+    /// Observes the encoded HTTP body immediately before each provider POST.
+    /// The callback receives no headers or URL. Bodies can contain sensitive
+    /// request content; install an observer only for explicitly enabled diagnostics.
+    /// The observer belongs to this signal and its subsequent clones, not the
+    /// cancellation registration or signals cloned before it was installed.
+    #[must_use]
+    pub fn with_request_body_observer(
+        mut self,
+        observer: impl Fn(&[u8]) + Send + Sync + 'static,
+    ) -> Self {
+        self.request_body_observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// Supplies an encoded body to a caller's observer, if installed.
+    /// Adapters call this after encoding and resolving credentials, before sending.
+    pub fn observe_request_body(&self, body: &[u8]) {
+        if let Some(observer) = &self.request_body_observer {
+            observer(body);
+        }
     }
 
     /// Returns whether this signal has been aborted.
