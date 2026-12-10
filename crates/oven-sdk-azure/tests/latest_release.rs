@@ -227,6 +227,112 @@ async fn forged_responses_hidden_continuation_with_recomputed_payload_hash_is_re
 }
 
 #[tokio::test]
+async fn azure_v4_replay_accepts_cookie_blank_slot_projection() {
+    use oven_sdk::{AssistantPart, is_semantic_text, replay};
+    use serde_json::{Value, json};
+
+    let output = json!([
+        {"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"summary"}],
+            "encrypted_content":"original-encrypted"},
+        {"type":"message","id":"msg","role":"assistant","content":[
+            {"type":"output_text","text":"\n\t"},
+            {"type":"output_text","text":" first "},
+            {"type":"output_text","text":"\u{2003}"},
+            {"type":"output_text","text":"second\n"},
+            {"type":"refusal","refusal":" "}
+        ]}
+    ]);
+    let server = MockServer::start().await;
+    let event =
+        json!({"type":"response.completed","response":{"status":"completed","output":output}});
+    common::mount(
+        &server,
+        "/openai/v1/responses",
+        format!("data: {event}\n\n"),
+    )
+    .await;
+    let model = common::provider(&server, AzureApiRoute::V1)
+        .responses("deployment", common::gpt5())
+        .unwrap();
+    let original = model
+        .complete(Request::new(Vec::new()), AbortSignal::default())
+        .await
+        .unwrap()
+        .turn;
+    let texts = |parts: &[AssistantPart]| {
+        parts
+            .iter()
+            .filter_map(|part| match part {
+                AssistantPart::Text(text) => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        texts(&original.message.content),
+        ["\n\t", " first ", "\u{2003}", "second\n"]
+    );
+    let artifact = original.finish.native_replay.as_ref().unwrap();
+    assert_eq!(artifact.payload()["items"], output);
+    assert!(replay::responses_items(artifact, &original.message.content).is_some());
+
+    let fingerprint_part = |part: &AssistantPart| matches!(part, AssistantPart::Custom(custom) if custom.kind == replay::AZURE_RESPONSES_FINGERPRINT_KIND);
+    let mut legacy = original.clone();
+    legacy
+        .message
+        .content
+        .retain(|part| !matches!(part, AssistantPart::Text(text) if !is_semantic_text(&text.text)));
+    assert_eq!(texts(&legacy.message.content), [" first ", "second\n"]);
+
+    let mut bad_parts = legacy.message.content.clone();
+    bad_parts.retain(|part| !fingerprint_part(part));
+    assert!(replay::responses_items(artifact, &bad_parts).is_none());
+    let mut partial = original.message.content.clone();
+    partial.retain(|part| !matches!(part, AssistantPart::Text(text) if text.text == "\u{2003}"));
+    assert!(replay::responses_items(artifact, &partial).is_none());
+    let mut reordered = legacy.message.content.clone();
+    let refusal = reordered.iter().position(|part| {
+        matches!(part, AssistantPart::Custom(custom) if custom.kind == "azure.openai.refusal")
+    }).unwrap();
+    reordered.swap(0, refusal);
+    assert!(replay::responses_items(artifact, &reordered).is_none());
+    let mut changed = legacy.message.content.clone();
+    for part in &mut changed {
+        if let AssistantPart::Text(text) = part {
+            text.text = text.text.trim().to_string();
+        }
+    }
+    assert!(replay::responses_items(artifact, &changed).is_none());
+    let mut tampered = artifact.payload().clone();
+    tampered["items"][1]["content"][0]["text"] = " ".into();
+    tampered["fingerprint"] = URL_SAFE_NO_PAD
+        .encode(Sha256::digest(
+            serde_json::to_vec(&tampered["items"]).unwrap(),
+        ))
+        .into();
+    let tampered = NativeReplayArtifact::capture(
+        artifact.adapter_id().clone(),
+        artifact.scope().clone(),
+        tampered,
+    )
+    .unwrap();
+    assert!(replay::responses_items(&tampered, &legacy.message.content).is_none());
+
+    let result = model
+        .complete(
+            Request::new(vec![HistoryTurn::assistant(legacy)]),
+            AbortSignal::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result.request.replay.decisions.as_slice(),
+        [decision] if decision.disposition == ReplayDisposition::Replayed));
+    let requests = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(body["input"], output);
+}
+
+#[tokio::test]
 async fn responses_replay_capture_strips_extras_and_optional_unknown_items_degrade() {
     let safe_server = MockServer::start().await;
     let safe = concat!(

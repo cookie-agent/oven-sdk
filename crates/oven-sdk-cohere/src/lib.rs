@@ -20,7 +20,7 @@ use oven_sdk::{
     NativeReplayArtifact, ProviderConfig, ProviderMetadata, ReplayCapability, ReplayDecision,
     ReplayDisposition, ReplayOutcome, ReplayPayloadError, ReplayPolicy, Request, RequestMetadata,
     ResourceId, ResponseFormat, ResponseHead, SanitizedBody, SecretString, SourcePart, StreamItem,
-    StreamPart, StreamResponse, ToolChoice, ToolContent, ToolResultPart, Usage,
+    StreamPart, StreamResponse, ToolChoice, ToolContent, ToolResultPart, Usage, is_semantic_text,
 };
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -1616,10 +1616,10 @@ fn decode_replay<'a>(
     let message = object.get("message")?;
     let fingerprint = object.get("fingerprint")?.as_str()?;
     let mut normalized_fingerprints = normalized.iter().filter_map(|part| match part {
-        AssistantPart::Custom(part) if part.kind == REPLAY_FINGERPRINT_KIND => part.data.as_str(),
+        AssistantPart::Custom(part) if part.kind == REPLAY_FINGERPRINT_KIND => Some(&part.data),
         _ => None,
     });
-    if normalized_fingerprints.next() != Some(fingerprint)
+    if normalized_fingerprints.next()?.as_str()? != fingerprint
         || normalized_fingerprints.next().is_some()
         || !fingerprint_matches(message, fingerprint)
     {
@@ -1639,8 +1639,17 @@ fn decode_replay<'a>(
     }) {
         return None;
     }
-    let full = body::assistant_message_matches(message, normalized, true);
-    if !full && !body::assistant_message_matches(message, normalized, false) {
+    let matches = |omit_blank_text| {
+        body::assistant_message_matches(message, normalized, true, omit_blank_text)
+            || body::assistant_message_matches(message, normalized, false, omit_blank_text)
+    };
+    let projected = !matches(false);
+    if projected
+        && (normalized
+            .iter()
+            .any(|part| matches!(part, AssistantPart::Text(text) if !is_semantic_text(&text.text)))
+            || !matches(true))
+    {
         return None;
     }
     if replay_reasoning {
@@ -1648,7 +1657,28 @@ fn decode_replay<'a>(
     } else {
         let mut messages = Vec::with_capacity(1);
         normalized_assistant(normalized, false, &mut messages).ok()?;
-        messages.into_iter().next()
+        if !projected {
+            return messages.into_iter().next();
+        }
+        // Keep the existing reasoning opt-out, but use the validated original text blocks.
+        // In particular, a witness-only turn still replays its original blank text.
+        let mut assistant = match messages.pop() {
+            Some(body::Message::Assistant(message)) => message,
+            None => body::AssistantMessage::new(),
+            _ => return None,
+        };
+        assistant.content = message
+            .get("content")?
+            .as_array()?
+            .iter()
+            .filter(|item| item.get("type").and_then(JsonValue::as_str) == Some("text"))
+            .map(|item| {
+                Some(body::AssistantContent::Text {
+                    text: item.get("text")?.as_str()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(body::Message::Assistant(assistant))
     }
 }
 
@@ -2554,13 +2584,29 @@ mod tests {
             for include_thinking in [true, false] {
                 for message in &candidates {
                     assert_eq!(
-                        body::assistant_message_matches(message, parts, include_thinking),
+                        body::assistant_message_matches(message, parts, include_thinking, false),
                         reference_matches(message, parts, include_thinking),
                         "parts={parts:?} include_thinking={include_thinking} message={message}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn blank_projection_checks_schema_of_omitted_cohere_items() {
+        let parts = [AssistantPart::Text(oven_sdk::TextPart::new("visible"))];
+        let mut message = serde_json::json!({"role":"assistant","content":[
+            {"type":"text","text":" \t"},
+            {"type":"text","text":"visible"},
+        ]});
+        assert!(body::assistant_message_matches(
+            &message, &parts, true, true
+        ));
+        message["content"][0]["unknown"] = true.into();
+        assert!(!body::assistant_message_matches(
+            &message, &parts, true, true
+        ));
     }
 
     #[test]

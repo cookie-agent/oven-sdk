@@ -6,7 +6,9 @@
 use std::{collections::BTreeMap, fmt};
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
-use oven_sdk::{AssistantPart, ContentValue, InputPart, JsonValue, SystemPart, ToolCallPart};
+use oven_sdk::{
+    AssistantPart, ContentValue, InputPart, JsonValue, SystemPart, ToolCallPart, is_semantic_text,
+};
 use serde::{Serialize, Serializer};
 
 use crate::CohereDocument;
@@ -573,10 +575,13 @@ pub(crate) fn is_tool_plan(reasoning: &oven_sdk::ReasoningPart) -> bool {
 /// reconstruction would produce from `parts`, without building it.
 ///
 /// The caller must already have rejected parts that normalized reconstruction cannot encode.
+/// `omit_blank_text` requires a validated full fingerprint and a nonempty normalized turn
+/// with no remaining blank text. Capture stores one item per complete content block.
 pub(crate) fn assistant_message_matches(
     message: &JsonValue,
     parts: &[AssistantPart],
     include_thinking: bool,
+    omit_blank_text: bool,
 ) -> bool {
     if parts
         .iter()
@@ -606,16 +611,22 @@ pub(crate) fn assistant_message_matches(
                 return false;
             }
             for item in items {
-                let Some((kind, text)) = content.next() else {
+                let Some(item) = item.as_object().filter(|item| item.len() == 2) else {
                     return false;
                 };
-                let Some(item) = item.as_object() else {
+                let Some(kind @ ("text" | "thinking")) =
+                    item.get("type").and_then(JsonValue::as_str)
+                else {
                     return false;
                 };
-                if item.len() != 2
-                    || item.get("type").and_then(JsonValue::as_str) != Some(kind)
-                    || item.get(kind).and_then(JsonValue::as_str) != Some(text)
-                {
+                let Some(text) = item.get(kind).and_then(JsonValue::as_str) else {
+                    return false;
+                };
+                // Validate even an omitted item; a hash is not a schema check.
+                if omit_blank_text && kind == "text" && !is_semantic_text(text) {
+                    continue;
+                }
+                if content.next() != Some((kind, text)) {
                     return false;
                 }
             }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{AssistantPart, JsonValue, NativeReplayArtifact};
+use crate::{AssistantPart, JsonValue, NativeReplayArtifact, is_semantic_text};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
@@ -64,13 +64,21 @@ pub(crate) fn decode<'a>(
         return None;
     }
     let artifact_fingerprint = root.get("fingerprint")?.as_str()?;
-    if fingerprint(items)?.as_str() != artifact_fingerprint
-        || normalized_fingerprint(normalized)? != artifact_fingerprint
-        || semantic_items(items) != semantic_normalized(normalized)
+    if normalized_fingerprint(normalized)? != artifact_fingerprint
+        || fingerprint(items)? != artifact_fingerprint
     {
         return None;
     }
-    Some(items)
+    let mut native = semantic_items(items);
+    let mut stored = semantic_normalized(normalized);
+    if native == stored {
+        return Some(items);
+    }
+    // Only the full turn fingerprint authorizes a comparison against Cookie's
+    // all-or-nothing blank-text projection. Reuse the nontext semantic checks.
+    native.as_object_mut()?.remove("text");
+    stored.as_object_mut()?.remove("text");
+    (native == stored && projected_parts_match(items, normalized)).then_some(items)
 }
 
 fn sanitize_item(item: &JsonValue) -> Option<JsonValue> {
@@ -215,11 +223,73 @@ fn validate_item_relations(items: &[JsonValue]) -> Option<()> {
 
 fn normalized_fingerprint(normalized: &[AssistantPart]) -> Option<&str> {
     let mut values = normalized.iter().filter_map(|part| match part {
-        AssistantPart::Custom(part) if part.kind == FINGERPRINT_KIND => part.data.as_str(),
+        AssistantPart::Custom(part) if part.kind == FINGERPRINT_KIND => Some(&part.data),
         _ => None,
     });
-    let value = values.next()?;
+    let value = values.next()?.as_str()?;
     values.next().is_none().then_some(value)
+}
+
+// Azure capture gives each output_text slot one Text block (all of its deltas
+// belong to that block). For the legacy path, require the remaining slots in
+// native order, including reasoning, refusals, and calls. Start-event order can
+// differ from native slot order in interleaved streams; do not guess then.
+fn projected_parts_match(items: &[JsonValue], normalized: &[AssistantPart]) -> bool {
+    use super::AZURE_RESPONSES_CONTINUATION;
+    const REFUSAL: &str = "azure.openai.refusal";
+
+    let native = items.iter().flat_map(|item| {
+        let fields: &[&str] = match item.get("type").and_then(JsonValue::as_str) {
+            Some("message") => &["content"],
+            Some("reasoning") => &["summary", "content"],
+            _ => &[],
+        };
+        fields
+            .iter()
+            .filter_map(move |field| item.get(*field)?.as_array())
+            .flatten()
+            .filter_map(|slot| match slot.get("type")?.as_str()? {
+                "output_text" => {
+                    let text = slot.get("text")?.as_str()?;
+                    is_semantic_text(text).then_some(("text", text))
+                }
+                "summary_text" | "reasoning_text" => {
+                    Some(("reasoning", slot.get("text")?.as_str()?))
+                }
+                "refusal" => Some((REFUSAL, slot.get("refusal")?.as_str()?)),
+                _ => None,
+            })
+            .chain(
+                item.get("call_id")
+                    .and_then(JsonValue::as_str)
+                    .map(|id| ("call", id)),
+            )
+    });
+    // Capture appends continuation markers and then the fingerprint. Their
+    // values were validated above; check placement/presence in the projection.
+    let continuations = items.iter().filter_map(|item| {
+        item.get("encrypted_content")?
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(|_| (AZURE_RESPONSES_CONTINUATION, ""))
+    });
+    let stored = normalized.iter().map(|part| match part {
+        AssistantPart::Text(text) => ("text", text.text.as_str()),
+        AssistantPart::Reasoning(reasoning) => ("reasoning", reasoning.text.as_str()),
+        AssistantPart::ToolCall(call) => ("call", call.id.as_str()),
+        AssistantPart::Custom(part) if part.kind == REFUSAL && part.data.is_string() => {
+            (REFUSAL, part.data.as_str().unwrap_or_default())
+        }
+        AssistantPart::Custom(part) if part.kind == AZURE_RESPONSES_CONTINUATION => {
+            (AZURE_RESPONSES_CONTINUATION, "")
+        }
+        AssistantPart::Custom(part) if part.kind == FINGERPRINT_KIND => (FINGERPRINT_KIND, ""),
+        _ => ("unsupported", ""),
+    });
+    native
+        .chain(continuations)
+        .chain(std::iter::once((FINGERPRINT_KIND, "")))
+        .eq(stored)
 }
 
 fn semantic_items(items: &[JsonValue]) -> JsonValue {

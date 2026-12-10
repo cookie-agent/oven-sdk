@@ -324,6 +324,139 @@ async fn reasoning_replay_declaration_controls_native_capture_and_replay() {
     );
 }
 
+fn replay_text_stream(text_parts: &[&[&str]], thinking: bool) -> String {
+    let mut out = String::new();
+    let mut event = |value: Value| {
+        out.push_str(&format!(
+            "event: {}\ndata: {value}\n\n",
+            value["type"].as_str().unwrap()
+        ));
+    };
+    event(
+        json!({"type":"message-start","id":"gen_blanks","delta":{"message":{"role":"assistant"}}}),
+    );
+    if thinking {
+        event(
+            json!({"type":"content-start","index":0,"delta":{"message":{"content":{"type":"thinking"}}}}),
+        );
+        event(
+            json!({"type":"content-delta","index":0,"delta":{"message":{"content":{"thinking":" \t"}}}}),
+        );
+        event(json!({"type":"content-end","index":0}));
+    }
+    for (i, deltas) in text_parts.iter().enumerate() {
+        let index = i + usize::from(thinking);
+        event(
+            json!({"type":"content-start","index":index,"delta":{"message":{"content":{"type":"text"}}}}),
+        );
+        for delta in *deltas {
+            event(
+                json!({"type":"content-delta","index":index,"delta":{"message":{"content":{"text":delta}}}}),
+            );
+        }
+        event(json!({"type":"content-end","index":index}));
+    }
+    event(json!({"type":"message-end","delta":{"finish_reason":"COMPLETE"}}));
+    out
+}
+
+#[tokio::test]
+async fn cohere_v2_replays_cookie_projection_with_original_text_blocks() {
+    use oven_sdk::is_semantic_text;
+
+    for reasoning in [true, false] {
+        let server = MockServer::start().await;
+        let text_parts: &[&[&str]] = if reasoning {
+            &[&["\n\t"], &[" ", "answer "], &["\u{2003}"]]
+        } else {
+            // The fingerprint is itself enough to survive Cookie's legacy filter.
+            &[&["\n\t"], &[]]
+        };
+        common::mount(&server, replay_text_stream(text_parts, reasoning)).await;
+        let mut capabilities = common::capabilities();
+        capabilities.replay.reasoning = reasoning;
+        let model = common::model_with(&server, "opaque", capabilities, CohereSettings::default());
+        let original = model
+            .complete(Request::new(Vec::new()), AbortSignal::default())
+            .await
+            .unwrap()
+            .turn;
+        let mut legacy = original.clone();
+        legacy.message.content.retain(
+            |part| !matches!(part, AssistantPart::Text(text) if !is_semantic_text(&text.text)),
+        );
+        assert_eq!(legacy.message.content.len(), if reasoning { 3 } else { 1 });
+        let native = &original.finish.native_replay.as_ref().unwrap().payload()["message"];
+        assert_eq!(
+            native["content"],
+            if reasoning {
+                json!([
+                    {"type":"thinking","thinking":" \t"},
+                    {"type":"text","text":"\n\t"},
+                    {"type":"text","text":" answer "},
+                    {"type":"text","text":"\u{2003}"},
+                ])
+            } else {
+                json!([
+                    {"type":"text","text":"\n\t"},
+                    {"type":"text","text":""},
+                ])
+            }
+        );
+
+        for turn in [original.clone(), legacy.clone()] {
+            let result = model
+                .complete(
+                    Request::new(vec![HistoryTurn::assistant(turn)]),
+                    AbortSignal::default(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(result.request.replay.decisions.as_slice(),
+                [decision] if decision.disposition == ReplayDisposition::Replayed));
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[1].body, requests[2].body);
+        let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(&body["messages"][0], native);
+
+        let mut missing = legacy.clone();
+        missing
+            .message
+            .content
+            .retain(|part| !matches!(part, AssistantPart::Custom(_)));
+        let mut partial = original.clone();
+        partial
+            .message
+            .content
+            .remove(if reasoning { 1 } else { 0 });
+        let mut changed = legacy;
+        if reasoning {
+            changed
+                .message
+                .content
+                .retain(|part| !matches!(part, AssistantPart::Reasoning(_)));
+        } else {
+            changed
+                .message
+                .content
+                .insert(0, AssistantPart::Text(oven_sdk::TextPart::new("\n")));
+        }
+        for turn in [missing, partial, changed] {
+            let result = model
+                .complete(
+                    Request::new(vec![HistoryTurn::assistant(turn)]),
+                    AbortSignal::default(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(result.request.replay.decisions.as_slice(),
+                [discarded, fallback] if matches!(discarded.disposition, ReplayDisposition::DiscardedInvalidPayload { .. })
+                    && fallback.disposition == ReplayDisposition::ReconstructedNormalized));
+        }
+    }
+}
+
 #[tokio::test]
 async fn optional_oversize_replay_is_discarded_but_required_replay_is_fatal() {
     let text = "x".repeat(NativeReplayArtifact::MAX_PAYLOAD_BYTES + 1024);
