@@ -3170,16 +3170,11 @@ fn decode_replay<'a>(
     if replay_fingerprint(items)?.as_str() != fingerprint {
         return None;
     }
-    let normalized_fingerprints = normalized
-        .iter()
-        .filter_map(|part| match part {
-            AssistantPart::Custom(part) if part.kind == REPLAY_FINGERPRINT_KIND => {
-                part.data.as_str()
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if normalized_fingerprints.as_slice() != [fingerprint] {
+    let mut witnesses = normalized.iter().filter_map(|part| match part {
+        AssistantPart::Custom(part) if part.kind == REPLAY_FINGERPRINT_KIND => Some(&part.data),
+        _ => None,
+    });
+    if witnesses.next()?.as_str()? != fingerprint || witnesses.next().is_some() {
         return None;
     }
     let mut native = replay_semantics(items)?;
