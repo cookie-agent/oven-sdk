@@ -34,6 +34,7 @@ fn with_payload(turn: &CompletedTurn, payload: serde_json::Value) -> CompletedTu
 }
 
 fn responses_message_document(
+    text: &str,
     phase: serde_json::Value,
     annotations: serde_json::Value,
     logprobs: serde_json::Value,
@@ -44,7 +45,7 @@ fn responses_message_document(
         "status":"completed",
         "role":"assistant",
         "phase":phase,
-        "content":[{"type":"output_text","text":"ok","annotations":annotations,"logprobs":logprobs}]
+        "content":[{"type":"output_text","text":text,"annotations":annotations,"logprobs":logprobs}]
     });
     format!(
         "data: {}\n\ndata: {}\n\n",
@@ -434,6 +435,66 @@ async fn responses_message_phase_and_metadata_round_trip_with_integrity_witness(
 }
 
 #[tokio::test]
+async fn responses_replays_filtered_blank_text_only_with_the_original_witness() {
+    for text in ["", " \n\t", " x "] {
+        let server = MockServer::start().await;
+        common::mount(
+            &server,
+            "/responses",
+            responses_message_document(
+                text,
+                serde_json::json!("final_answer"),
+                serde_json::json!([]),
+                serde_json::json!([]),
+            ),
+        )
+        .await;
+        let model = common::official_responses(&server, "fixture-model");
+        let mut turn = model
+            .complete(Request::new(Vec::new()), AbortSignal::default())
+            .await
+            .unwrap()
+            .turn;
+        let [AssistantPart::Text(part), AssistantPart::Custom(_)] = turn.message.content.as_slice()
+        else {
+            panic!("expected text followed by a message witness");
+        };
+        assert_eq!(part.text, text);
+        let decode = oven_sdk::replay::responses_items;
+        assert!(
+            decode(
+                turn.finish.native_replay.as_ref().unwrap(),
+                &turn.message.content
+            )
+            .is_some(),
+            "unfiltered history still replays"
+        );
+        turn.message.content.remove(0);
+        let artifact = turn.finish.native_replay.as_ref().unwrap();
+        if text == " x " {
+            assert!(
+                decode(artifact, &turn.message.content).is_none(),
+                "losing real text must fail"
+            );
+            continue;
+        }
+        let items = decode(artifact, &turn.message.content).expect("filtered blank replays");
+        assert_eq!(items[0]["content"][0]["text"], text);
+        assert!(decode(artifact, &[]).is_none(), "the witness is required");
+        let mut changed = artifact.payload().clone();
+        changed["items"][0]["phase"] = "commentary".into();
+        let forged = with_payload(&turn, changed);
+        assert!(
+            decode(
+                forged.finish.native_replay.as_ref().unwrap(),
+                &forged.message.content
+            )
+            .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn responses_nullable_phase_and_logprobs_round_trip_together_and_separately() {
     for (phase, logprobs) in [
         (serde_json::Value::Null, serde_json::Value::Null),
@@ -444,7 +505,7 @@ async fn responses_nullable_phase_and_logprobs_round_trip_together_and_separatel
         common::mount(
             &server,
             "/responses",
-            responses_message_document(phase, serde_json::json!([]), logprobs),
+            responses_message_document("ok", phase, serde_json::json!([]), logprobs),
         )
         .await;
         let model = common::official_responses(&server, "gpt-6-astra");
@@ -486,6 +547,7 @@ async fn responses_nonempty_message_metadata_round_trips_and_missing_witness_rec
         &server,
         "/responses",
         responses_message_document(
+            "ok",
             serde_json::json!("commentary"),
             serde_json::json!([{
                 "type":"url_citation",
@@ -567,6 +629,7 @@ async fn responses_replay_never_omits_message_witness() {
         &server,
         "/responses",
         responses_message_document(
+            "ok",
             serde_json::Value::Null,
             serde_json::json!([]),
             serde_json::Value::Null,

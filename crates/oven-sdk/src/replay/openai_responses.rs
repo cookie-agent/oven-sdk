@@ -27,7 +27,13 @@ pub(crate) fn decode<'a>(
         return None;
     }
     let items = root.get("items")?.as_array()?;
-    let semantic = semantic_items(items)?;
+    // Older histories omitted all blank text when another part survived. Accept
+    // that projection only for messages whose entire original item is bound
+    // by a continuation hash. Otherwise an inserted block is undetectable.
+    let blanks_omitted = !normalized.is_empty() && !normalized.iter().any(|part| {
+        matches!(part, AssistantPart::Text(text) if !crate::is_semantic_text(&text.text))
+    });
+    let semantic = semantic_items(items, blanks_omitted)?;
     matches_normalized(&semantic, normalized).then_some(items.as_slice())
 }
 
@@ -52,11 +58,11 @@ enum Semantic<'a> {
     },
 }
 
-fn semantic_items(items: &[JsonValue]) -> Option<Vec<Semantic<'_>>> {
+fn semantic_items(items: &[JsonValue], blanks_omitted: bool) -> Option<Vec<Semantic<'_>>> {
     let mut semantic = Vec::with_capacity(items.len() + 2);
     for item in items {
         match item.get("type")?.as_str()? {
-            "message" => message_semantics(item, &mut semantic)?,
+            "message" => message_semantics(item, &mut semantic, blanks_omitted)?,
             "reasoning" => reasoning_semantics(item, &mut semantic)?,
             "function_call" => function_semantics(item, &mut semantic)?,
             // Server-side compaction state: opaque, with no normalized part.
@@ -72,7 +78,11 @@ fn semantic_items(items: &[JsonValue]) -> Option<Vec<Semantic<'_>>> {
     Some(semantic)
 }
 
-fn message_semantics<'a>(item: &'a JsonValue, semantic: &mut Vec<Semantic<'a>>) -> Option<()> {
+fn message_semantics<'a>(
+    item: &'a JsonValue,
+    semantic: &mut Vec<Semantic<'a>>,
+    blanks_omitted: bool,
+) -> Option<()> {
     exact_keys(
         item,
         &["type", "id", "status", "role", "content", "phase"],
@@ -89,8 +99,12 @@ fn message_semantics<'a>(item: &'a JsonValue, semantic: &mut Vec<Semantic<'a>>) 
             if matches!(phase.as_str(), "commentary" | "final_answer") => {}
         Some(_) => return None,
     }
-    let mut has_metadata = item.get("phase").is_some();
-    for part in item.get("content")?.as_array()? {
+    let content = item.get("content")?.as_array()?;
+    let has_metadata = item.get("phase").is_some()
+        || content
+            .iter()
+            .any(|part| part.get("annotations").is_some() || part.get("logprobs").is_some());
+    for part in content {
         exact_keys(
             part,
             &["type", "text", "annotations", "logprobs"],
@@ -101,15 +115,14 @@ fn message_semantics<'a>(item: &'a JsonValue, semantic: &mut Vec<Semantic<'a>>) 
         }
         if let Some(annotations) = part.get("annotations") {
             annotations.as_array()?;
-            has_metadata = true;
         }
-        if let Some(logprobs) = part.get("logprobs") {
-            if !logprobs.is_null() {
-                logprobs.as_array()?;
-            }
-            has_metadata = true;
+        if let Some(logprobs) = part.get("logprobs").filter(|value| !value.is_null()) {
+            logprobs.as_array()?;
         }
-        semantic.push(Semantic::Text(part.get("text")?.as_str()?));
+        let text = part.get("text")?.as_str()?;
+        if !blanks_omitted || !has_metadata || crate::is_semantic_text(text) {
+            semantic.push(Semantic::Text(text));
+        }
     }
     if has_metadata {
         semantic.push(Semantic::MessageContinuation {
