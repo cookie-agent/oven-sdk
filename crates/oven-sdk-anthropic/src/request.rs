@@ -1114,11 +1114,13 @@ pub(crate) fn encode_request(
                     }
                 }
                 let mut content = content.unwrap_or_default();
-                attach_assistant_cache_markers(
-                    &mut content,
-                    &turn.message.content,
-                    &cache_plan.history[index],
-                );
+                if !cache_plan.markers.is_empty() {
+                    attach_assistant_cache_markers(
+                        &mut content,
+                        &turn.message.content,
+                        &cache_plan.history[index],
+                    );
+                }
                 if index == request.history.len() - 1 {
                     trim_final_assistant_prefill(&mut content);
                 }
@@ -1654,7 +1656,13 @@ fn attach_assistant_cache_markers(
         let Some(normalized_type) = assistant_block_type(part) else {
             continue;
         };
-        while content.get(wire_index).and_then(Block::block_type) != Some(normalized_type) {
+        // Empty normalized text cannot carry cache control. A replayed native
+        // empty text block is likewise not a slot for the next text's marker.
+        while !content.get(wire_index).is_some_and(|block| {
+            block.block_type() == Some(normalized_type)
+                && !matches!(block, Block::Native(native) if normalized_type == "text"
+                    && native.value.get("text").and_then(JsonValue::as_str) == Some(""))
+        }) {
             wire_index += 1;
             if wire_index >= content.len() {
                 return;
@@ -1682,6 +1690,37 @@ mod tests {
             )])),
         });
         assert!(assistant_block(&part).is_none());
+    }
+
+    #[test]
+    fn native_empty_text_does_not_take_the_next_texts_cache_marker() {
+        let native = serde_json::json!([{"type":"text","text":""},{"type":"text","text":"answer"}]);
+        let mut blocks = native
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                Block::Native(NativeBlock {
+                    value: item.as_object().unwrap(),
+                    cache: None,
+                    text: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        let parts = ["", "answer"].map(|text| AssistantPart::Text(oven_sdk::TextPart::new(text)));
+        let plan = TurnCachePlan {
+            parts: vec![],
+            message: Some((
+                1,
+                AnthropicCacheControl {
+                    ttl: crate::AnthropicCacheTtl::FiveMinutes,
+                },
+            )),
+        };
+        attach_assistant_cache_markers(&mut blocks, &parts, &plan);
+        let wire = serde_json::to_value(&blocks).unwrap();
+        assert!(wire[0].get("cache_control").is_none());
+        assert!(wire[1].get("cache_control").is_some());
     }
 
     #[test]

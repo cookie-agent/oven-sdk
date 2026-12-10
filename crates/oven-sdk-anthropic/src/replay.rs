@@ -77,7 +77,7 @@ impl<'a> Expected<'a> {
                     None => Self::Thinking(&reasoning.text),
                 },
             ),
-            AssistantPart::Text(text) if !text.text.is_empty() => Some(Self::Text(&text.text)),
+            AssistantPart::Text(text) => Some(Self::Text(&text.text)),
             AssistantPart::ToolCall(call) => Some(Self::ToolUse(call)),
             _ => None,
         }
@@ -126,10 +126,14 @@ impl<'a> Expected<'a> {
 }
 
 fn semantic_content_matches(content: &[JsonValue], normalized: &[AssistantPart]) -> bool {
-    let mut blocks = content.iter();
+    let mut blocks = content.iter().peekable();
     for expected in normalized.iter().filter_map(Expected::from_part) {
-        if !blocks.next().is_some_and(|block| expected.matches(block)) {
-            return false;
+        if blocks.next_if(|block| expected.matches(block)).is_none() {
+            // Some histories contain an empty normalized slot with no wire block.
+            // The converse is not safe: never ignore an extra native block.
+            if !matches!(expected, Expected::Text("")) {
+                return false;
+            }
         }
     }
     blocks.next().is_none()
@@ -227,6 +231,19 @@ mod tests {
         let mut unsigned = content();
         unsigned[0].as_object_mut().unwrap().remove("signature");
         assert!(semantic_content_matches(&unsigned, &parts()));
+    }
+
+    #[test]
+    fn retained_blank_text_in_a_signed_tool_turn_matches_only_in_place() {
+        for blank in ["", " \n\t"] {
+            let mut parts = parts();
+            parts[2] = AssistantPart::Text(TextPart::new(blank));
+            let mut blocks = content();
+            blocks.insert(2, json!({"type":"text","text":blank}));
+            assert!(semantic_content_matches(&blocks, &parts));
+            parts.remove(2);
+            assert!(!semantic_content_matches(&blocks, &parts));
+        }
     }
 
     #[test]
