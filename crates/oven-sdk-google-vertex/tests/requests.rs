@@ -34,10 +34,13 @@ async fn google_standard_tool_blocks_replay_with_matching_wire_result_ids() {
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_raw("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n", "text/event-stream")).mount(&server).await;
     let call = ToolCallPart::new("native-call", "lookup", json!({}));
     let mut finish = Finish::new(Default::default(), FinishReason::ToolCalls);
-    finish.native_replay = Some(NativeReplayArtifact::new(AdapterId::new("google-source"), NativeContextScope::new(oven_sdk::ProviderId::new("other"), oven_sdk::ModelId::new("other"), ResourceId::new("other").unwrap()).unwrap(), json!({"role":"model","parts":[{"functionCall":{"id":"native-call","name":"lookup","args":{}}}]})).unwrap());
+    finish.native_replay = Some(NativeReplayArtifact::new(AdapterId::new("google-source"), NativeContextScope::new(oven_sdk::ProviderId::new("other"), oven_sdk::ModelId::new("other"), ResourceId::new("other").unwrap()).unwrap(), json!({"role":"model","parts":[{"functionCall":{"id":"native-call","name":"lookup","args":{}}},{"text":" \n"}]})).unwrap());
     let request = Request::new(vec![
         HistoryTurn::assistant(CompletedTurn::new(
-            AssistantMessage::new(vec![AssistantPart::ToolCall(call)]),
+            AssistantMessage::new(vec![
+                AssistantPart::ToolCall(call),
+                AssistantPart::Text(oven_sdk::TextPart::new(" \n")),
+            ]),
             finish,
         )),
         HistoryTurn::tool(ToolMessage::new(vec![ToolResultPart::new(
@@ -65,6 +68,7 @@ async fn google_standard_tool_blocks_replay_with_matching_wire_result_ids() {
         body["contents"][0]["parts"][0]["functionCall"]["id"],
         "native-call"
     );
+    assert_eq!(body["contents"][0]["parts"][1], json!({"text":" \n"}));
     assert_eq!(
         body["contents"][1]["parts"][0]["functionResponse"]["id"],
         "native-call"

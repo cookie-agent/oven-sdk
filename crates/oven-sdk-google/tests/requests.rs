@@ -30,10 +30,13 @@ async fn vertex_standard_tool_blocks_replay_with_matching_wire_result_ids() {
     let mut call = ToolCallPart::new("local-call", "lookup", json!({}));
     call.provider_item_id = Some("provider-call".into());
     let mut finish = Finish::new(Default::default(), FinishReason::ToolCalls);
-    finish.native_replay = Some(NativeReplayArtifact::new(AdapterId::new("vertex-source"), oven_sdk::NativeContextScope::new(oven_sdk::ProviderId::new("other"), oven_sdk::ModelId::new("other"), oven_sdk::ResourceId::new("other").unwrap()).unwrap(), json!({"format":"oven.google.vertex.generate-content.assistant.v4","content":{"role":"model","parts":[{"functionCall":{"id":"provider-call","name":"lookup","args":{}}}]}})).unwrap());
+    finish.native_replay = Some(NativeReplayArtifact::new(AdapterId::new("vertex-source"), oven_sdk::NativeContextScope::new(oven_sdk::ProviderId::new("other"), oven_sdk::ModelId::new("other"), oven_sdk::ResourceId::new("other").unwrap()).unwrap(), json!({"format":"oven.google.vertex.generate-content.assistant.v4","content":{"role":"model","parts":[{"functionCall":{"id":"provider-call","name":"lookup","args":{}}},{"text":" \n"}]}})).unwrap());
     let request = Request::new(vec![
         HistoryTurn::assistant(CompletedTurn::new(
-            AssistantMessage::new(vec![AssistantPart::ToolCall(call)]),
+            AssistantMessage::new(vec![
+                AssistantPart::ToolCall(call),
+                AssistantPart::Text(oven_sdk::TextPart::new(" \n")),
+            ]),
             finish,
         )),
         HistoryTurn::tool(ToolMessage::new(vec![ToolResultPart::new(
@@ -55,6 +58,7 @@ async fn vertex_standard_tool_blocks_replay_with_matching_wire_result_ids() {
         body["contents"][0]["parts"][0]["functionCall"]["id"],
         "provider-call"
     );
+    assert_eq!(body["contents"][0]["parts"][1], json!({"text":" \n"}));
     assert_eq!(
         body["contents"][1]["parts"][0]["functionResponse"]["id"],
         "provider-call"
@@ -599,7 +603,7 @@ async fn thought_signatures_survive_native_replay_request_encoding() {
                     json!({
                         "candidates":[{"content":{"parts":[
                             {"text":"thinking","thought":true,"thoughtSignature":"signature-1"},
-                            {"text":"answer"}
+                            {"text":" \n"}
                         ]},"finishReason":"STOP"}]
                     })
                 )),
@@ -636,6 +640,7 @@ async fn thought_signatures_survive_native_replay_request_encoding() {
         .unwrap();
     let requests = first.received_requests().await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(body["contents"][0]["parts"][1], json!({"text":" \n"}));
     assert_eq!(
         body.pointer("/contents/0/parts/0/thoughtSignature")
             .and_then(serde_json::Value::as_str),

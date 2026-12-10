@@ -18,6 +18,7 @@ async fn signed_reasoning_replays_exactly_and_model_switch_discards() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "output":{"message":{"role":"assistant","content":[
                 {"reasoningContent":{"reasoningText":{"text":"think","signature":"signed"}}},
+                {"text":" \n"},
                 {"text":"answer"}
             ]}},
             "stopReason":"end_turn",
@@ -71,6 +72,8 @@ async fn signed_reasoning_replays_exactly_and_model_switch_discards() {
         body.pointer("/messages/0/content/0/reasoningContent/reasoningText/signature"),
         Some(&json!("signed"))
     );
+
+    assert_eq!(body["messages"][0]["content"][1], json!({"text":" \n"}));
 
     let switched = support::model(
         &server.uri(),

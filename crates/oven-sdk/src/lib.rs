@@ -824,14 +824,10 @@ impl TextPart {
 
 /// Returns whether assistant text carries semantic content.
 ///
-/// This is the single definition of visible text content for normalized
-/// turns: text that is entirely whitespace renders as nothing, so it is not
-/// content even when the provider sent it as non-empty deltas. Consumers
-/// materializing canonical assistant turns (accumulators, transcripts, replay
-/// validators) must apply this rule so providers that pad thinking-model
-/// responses with whitespace filler do not produce blank content rows or
-/// replay mismatches. Providers' raw bytes remain preserved in native replay
-/// metadata; this rule governs only the normalized view.
+/// Apply this to a whole text block when deciding whether to display it, not to
+/// individual stream deltas. Preserve even blank blocks in completed history:
+/// native replay can bind their content, order, or metadata. A replay codec
+/// comparing previously filtered history must still validate its witnesses.
 #[must_use]
 pub fn is_semantic_text(value: &str) -> bool {
     !value.trim().is_empty()

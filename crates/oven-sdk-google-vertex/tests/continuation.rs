@@ -38,7 +38,7 @@ async fn required_signature_witness_survives_full_and_partial_calls_and_blocks_m
         };
         let body = format!(
             "data: {}\n\n",
-            json!({"candidates":[{"content":{"parts":[{"functionCall":call,"thoughtSignature":"opaque-signature"}]},"finishReason":"STOP"}]})
+            json!({"candidates":[{"content":{"parts":[{"functionCall":call,"thoughtSignature":"opaque-signature"},{"text":" \n"}]},"finishReason":"STOP"}]})
         );
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
@@ -90,6 +90,7 @@ async fn required_signature_witness_survives_full_and_partial_calls_and_blocks_m
             body["contents"][0]["parts"][0]["thoughtSignature"],
             "opaque-signature"
         );
+        assert_eq!(body["contents"][0]["parts"][1], json!({"text":" \n"}));
         for damage in ["missing", "changed", "removed"] {
             let mut broken = first.clone();
             let artifact = broken.finish.native_replay.take().unwrap();
