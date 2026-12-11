@@ -279,12 +279,18 @@ impl State {
 
     pub(crate) fn finish(
         &mut self,
-        _done_marker: bool,
+        done_marker: bool,
         parts: &mut Vec<StreamPart>,
         bytes: u64,
     ) -> Result<(), ModelError> {
         if self.done {
             return Ok(());
+        }
+        if !done_marker && self.finish_reason.is_none() {
+            return Err(ModelError::unexpected_eof(
+                "Azure Chat stream ended before a finish reason or [DONE] marker",
+            )
+            .with_bytes_received(bytes));
         }
         self.close_reasoning(parts);
         if self.text_open {
