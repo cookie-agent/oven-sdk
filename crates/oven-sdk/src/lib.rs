@@ -1843,7 +1843,8 @@ impl Request {
 pub struct DeferredTools<'a> {
     deferred: BTreeSet<&'a str>,
     loaded: BTreeSet<&'a str>,
-    loads: BTreeMap<&'a str, Vec<&'a str>>,
+    loads: BTreeMap<(usize, usize), Vec<&'a str>>,
+    result_positions: BTreeMap<&'a str, Option<(usize, usize)>>,
     warnings: Vec<String>,
 }
 
@@ -1860,11 +1861,19 @@ impl<'a> DeferredTools<'a> {
                 .collect(),
             ..Self::default()
         };
-        for turn in &request.history {
+        for (history_index, turn) in request.history.iter().enumerate() {
             let HistoryTurn::Tool(message) = turn else {
                 continue;
             };
-            for result in &message.results {
+            for (result_index, result) in message.results.iter().enumerate() {
+                let position = (history_index, result_index);
+                if plan.is_active() {
+                    // The legacy ID lookup must detect reuse even on plain results.
+                    plan.result_positions
+                        .entry(result.tool_call_id.as_str())
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(position));
+                }
                 let ToolContent::LoadTools { names, .. } = &result.content else {
                     continue;
                 };
@@ -1882,7 +1891,9 @@ impl<'a> DeferredTools<'a> {
                         ));
                     }
                 }
-                plan.loads.insert(result.tool_call_id.as_str(), new);
+                if !new.is_empty() {
+                    plan.loads.insert(position, new);
+                }
             }
         }
         plan
@@ -1907,10 +1918,27 @@ impl<'a> DeferredTools<'a> {
     }
 
     /// The deferred tools the result answering `tool_call_id` loads first,
-    /// in the order it names them. Empty for any other result.
+    /// in the order it names them. Empty if the ID is absent or repeated among
+    /// tool-message results. Use [`Self::newly_loaded_at`] when walking history.
     #[must_use]
     pub fn newly_loaded(&self, tool_call_id: &str) -> &[&'a str] {
-        self.loads.get(tool_call_id).map_or(&[], Vec::as_slice)
+        match self.result_positions.get(tool_call_id) {
+            Some(Some((history_index, result_index))) => {
+                self.newly_loaded_at(*history_index, *result_index)
+            }
+            _ => &[],
+        }
+    }
+
+    /// The deferred tools this result loads first, in the order it names them.
+    /// Both indices are zero-based in the original request: `history_index`
+    /// in [`Request::history`] and `result_index` in [`ToolMessage::results`].
+    /// Empty for positions that do not load any new tools.
+    #[must_use]
+    pub fn newly_loaded_at(&self, history_index: usize, result_index: usize) -> &[&'a str] {
+        self.loads
+            .get(&(history_index, result_index))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Warnings for names that load no declared tool.

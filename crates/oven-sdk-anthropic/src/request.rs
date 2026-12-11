@@ -996,7 +996,7 @@ pub(crate) fn encode_request(
                             wire_cache(cache_plan.history[index].marker_for(part_index)),
                             protocol,
                             if native_deferral {
-                                deferred.newly_loaded(&result.tool_call_id)
+                                deferred.newly_loaded_at(index, part_index)
                             } else {
                                 &[]
                             },

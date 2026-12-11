@@ -127,19 +127,28 @@ async fn deferred_tools_are_flagged_and_loads_become_tool_references() {
 }
 
 #[tokio::test]
-async fn a_tool_loaded_again_is_referenced_once() {
+async fn reused_call_ids_reference_only_the_tools_each_result_loads() {
     let request = Request::new(history(&[
         ("call_1", &["get_weather"]),
-        ("call_2", &["get_weather"]),
+        ("call_1", &["get_weather", "get_time"]),
+        ("call_1", &["get_weather"]),
     ]))
-    .with_tools(vec![tool("tool_search"), tool("get_weather").deferred()]);
+    .with_tools(vec![
+        tool("tool_search"),
+        tool("get_weather").deferred(),
+        tool("get_time").deferred(),
+    ]);
     let (body, _) = send(DeferredToolsCapability::Native, request).await;
+    for (index, name) in [(2, "get_weather"), (4, "get_time")] {
+        let result = &body["messages"][index]["content"][0];
+        assert_eq!(result["tool_use_id"], "call_1");
+        assert_eq!(
+            result["content"],
+            serde_json::json!([{"type": "tool_reference", "tool_name": name}])
+        );
+    }
     assert_eq!(
-        body["messages"][2]["content"][0]["content"][0]["type"],
-        "tool_reference"
-    );
-    assert_eq!(
-        body["messages"][4]["content"][0]["content"], "Loaded tools: get_weather",
+        body["messages"][6]["content"][0]["content"], "Loaded tools: get_weather",
         "a result with nothing new to load is text"
     );
 }

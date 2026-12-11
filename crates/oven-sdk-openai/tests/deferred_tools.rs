@@ -49,6 +49,7 @@ fn user(text: &str) -> HistoryTurn {
 
 /// A history that searched, loaded `get_weather`, called it, and got a result.
 fn loaded_history(weather_call: ToolCallPart) -> Vec<HistoryTurn> {
+    let weather_result = result(&weather_call.id, ToolContent::Text("Sunny".into()));
     vec![
         user("What is the weather in Paris?"),
         assistant(ToolCallPart::new(
@@ -58,7 +59,7 @@ fn loaded_history(weather_call: ToolCallPart) -> Vec<HistoryTurn> {
         )),
         result("call_s", load(&["get_weather"])),
         assistant(weather_call),
-        result("call_w", ToolContent::Text("Sunny".into())),
+        weather_result,
     ]
 }
 
@@ -99,8 +100,9 @@ async fn deferred_tools_load_through_an_additional_tools_item() {
     let server = MockServer::start().await;
     common::mount(&server, "/responses", common::responses_document("ok")).await;
     let model = model(&server, DeferredToolsCapability::Native);
+    // The plain weather result reuses the ID of the search result.
     let request = Request::new(loaded_history(ToolCallPart::new(
-        "call_w",
+        "call_s",
         "get_weather",
         serde_json::json!({"city": "Paris"}),
     )))
@@ -133,6 +135,7 @@ async fn deferred_tools_load_through_an_additional_tools_item() {
     assert_eq!(item["role"], "developer");
     assert_eq!(item["tools"][0]["name"], "get_weather");
     assert_eq!(item["tools"].as_array().expect("tools").len(), 1);
+    assert_eq!(items_of_type(&body, "additional_tools").len(), 1);
 
     let calls = items_of_type(&body, "function_call");
     let weather = calls
@@ -343,8 +346,9 @@ mod kimi {
             CompatibleChatDeferredTools::SystemMessage,
         )
         .expect("model");
+        // The later result shares the call ID but must not add a tools message.
         let request = Request::new(loaded_history(ToolCallPart::new(
-            "call_w",
+            "call_s",
             "get_weather",
             serde_json::json!({}),
         )))

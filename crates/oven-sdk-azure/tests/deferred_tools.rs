@@ -78,12 +78,13 @@ async fn deferred_tools_load_through_an_additional_tools_item() {
         .responses("deployment", setup())
         .expect("model");
     let mut history = searched_and_loaded();
+    // The next turn reuses the search call's ID but is not a load.
     history.push(assistant(ToolCallPart::new(
-        "call_w",
+        "call_s",
         "get_weather",
         serde_json::json!({}),
     )));
-    history.push(result("call_w", ToolContent::Text("Sunny".into())));
+    history.push(result("call_s", ToolContent::Text("Sunny".into())));
     let request =
         Request::new(history).with_tools(vec![tool("tool_search"), tool("get_weather").deferred()]);
     let mut stream = model
@@ -95,11 +96,21 @@ async fn deferred_tools_load_through_an_additional_tools_item() {
     let body = body_of(&server, 0).await;
     assert_eq!(body["tools"].as_array().expect("tools").len(), 1);
     let input = body["input"].as_array().expect("input");
-    let item = input
+    let load = input
         .iter()
-        .find(|item| item["type"] == "additional_tools")
-        .expect("additional_tools item");
-    assert_eq!(item["tools"][0]["name"], "get_weather");
+        .position(|item| item["type"] == "function_call_output" && item["call_id"] == "call_s")
+        .expect("load output");
+    assert_eq!(input[load]["output"], "Loaded tools: get_weather");
+    assert_eq!(input[load + 1]["type"], "additional_tools");
+    assert_eq!(input[load + 1]["tools"][0]["name"], "get_weather");
+    assert_eq!(
+        input
+            .iter()
+            .filter(|item| item["type"] == "additional_tools")
+            .count(),
+        1,
+        "the later plain result with the same call ID must not load tools"
+    );
     assert_eq!(calls(&body, "get_weather")[0]["namespace"], "get_weather");
 }
 

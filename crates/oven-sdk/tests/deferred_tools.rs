@@ -152,6 +152,57 @@ fn the_first_result_naming_a_deferred_tool_loads_it() {
 }
 
 #[test]
+fn repeated_call_ids_load_tools_at_their_own_result_positions() {
+    let mut request = request(
+        vec![
+            tool("tool_search"),
+            tool("a").deferred(),
+            tool("b").deferred(),
+            tool("c").deferred(),
+            tool("d").deferred(),
+        ],
+        &[("call_1", &["b", "a"]), ("call_1", &["a", "c"])],
+    );
+    request.history.extend([
+        HistoryTurn::assistant(CompletedTurn::new(
+            AssistantMessage::new(
+                ["call_1", "call_2"]
+                    .into_iter()
+                    .map(|id| {
+                        AssistantPart::ToolCall(ToolCallPart::new(
+                            id,
+                            "tool_search",
+                            serde_json::json!({}),
+                        ))
+                    })
+                    .collect(),
+            ),
+            Finish::new(Default::default(), FinishReason::ToolCalls),
+        )),
+        HistoryTurn::tool(ToolMessage::new(vec![
+            ToolResultPart::new("call_1", ToolContent::Text("No match".into())),
+            ToolResultPart::new("call_2", load(&["d"])),
+        ])),
+    ]);
+    request
+        .validate_for(&capabilities(DeferredToolsCapability::Native))
+        .expect("IDs may repeat across turns");
+
+    let plan = DeferredTools::of(&request);
+    assert_eq!(plan.newly_loaded_at(2, 0), ["b", "a"]);
+    assert_eq!(plan.newly_loaded_at(4, 0), ["c"]);
+    assert!(plan.newly_loaded_at(6, 0).is_empty());
+    assert_eq!(plan.newly_loaded_at(6, 1), ["d"]);
+    assert!(plan.newly_loaded("call_1").is_empty());
+    assert_eq!(plan.newly_loaded("call_2"), ["d"]);
+    assert!(
+        ["a", "b", "c", "d"]
+            .into_iter()
+            .all(|name| plan.is_loaded(name))
+    );
+}
+
+#[test]
 fn undeclared_names_warn_and_eager_names_are_dropped_quietly() {
     let request = request(
         vec![tool("tool_search"), tool("read"), tool("a").deferred()],

@@ -361,10 +361,10 @@ fn encode_input<'a>(
                     input.push(function_output(result)?);
                 }
                 if native_deferral {
-                    let tools = message
-                        .results
-                        .iter()
-                        .flat_map(|result| deferred.newly_loaded(&result.tool_call_id))
+                    let tools = (0..message.results.len())
+                        .flat_map(|result_index| {
+                            deferred.newly_loaded_at(history_index, result_index)
+                        })
                         .filter_map(|name| request.tools.iter().find(|tool| tool.name == *name))
                         .map(function_tool)
                         .collect::<Vec<_>>();
