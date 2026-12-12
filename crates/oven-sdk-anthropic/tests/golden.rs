@@ -433,7 +433,7 @@ async fn golden_native_replay_with_signed_and_redacted_thinking() {
 }
 
 #[tokio::test]
-async fn golden_native_replay_from_other_model_drops_redacted_thinking() {
+async fn golden_native_replay_from_other_model_keeps_redacted_thinking() {
     let server = server().await;
     let artifact = replay_artifact(
         &server,

@@ -209,6 +209,9 @@ pub(crate) enum Part<'a> {
     Native {
         value: &'a JsonMap,
         strip_signature: bool,
+        /// Sends Google's documented validator-skipping signature in place of the
+        /// part's own, for a function call whose signature cannot be replayed.
+        sentinel_signature: Option<&'static str>,
     },
 }
 
@@ -312,12 +315,18 @@ impl Serialize for Part<'_> {
             Self::Native {
                 value,
                 strip_signature,
+                sentinel_signature,
             } => {
                 let mut map = serializer.serialize_map(None)?;
                 for (key, value) in *value {
-                    if !(*strip_signature && key == "thoughtSignature") {
+                    if !((*strip_signature || sentinel_signature.is_some())
+                        && key == "thoughtSignature")
+                    {
                         map.serialize_entry(key, value)?;
                     }
+                }
+                if let Some(signature) = sentinel_signature {
+                    map.serialize_entry("thoughtSignature", signature)?;
                 }
                 map.end()
             }

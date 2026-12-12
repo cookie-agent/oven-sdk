@@ -209,6 +209,7 @@ pub(crate) enum Part<'a> {
         id: Option<&'a str>,
         name: &'a str,
         args: &'a JsonValue,
+        thought_signature: Option<&'static str>,
     },
     FunctionResponse {
         id: Option<&'a str>,
@@ -220,6 +221,9 @@ pub(crate) enum Part<'a> {
     Native {
         value: &'a JsonMap,
         strip_signature: bool,
+        /// Sends Google's documented validator-skipping signature in place of the
+        /// part's own, for a function call whose signature cannot be replayed.
+        sentinel_signature: Option<&'static str>,
     },
 }
 
@@ -243,7 +247,7 @@ impl<'a> Part<'a> {
                 mime_type,
                 file_uri,
             } => mime_type.len() + file_uri.len(),
-            Self::FunctionCall { id, name, args } => {
+            Self::FunctionCall { id, name, args, .. } => {
                 64 + id.map_or(0, str::len) + name.len() + json_hint(args)
             }
             Self::FunctionResponse {
@@ -287,8 +291,13 @@ impl Serialize for Part<'_> {
                 )?;
                 map.end()
             }
-            Self::FunctionCall { id, name, args } => {
-                let mut map = serializer.serialize_map(Some(1))?;
+            Self::FunctionCall {
+                id,
+                name,
+                args,
+                thought_signature,
+            } => {
+                let mut map = serializer.serialize_map(None)?;
                 map.serialize_entry(
                     "functionCall",
                     &FunctionCall {
@@ -297,6 +306,9 @@ impl Serialize for Part<'_> {
                         id: *id,
                     },
                 )?;
+                if let Some(signature) = thought_signature {
+                    map.serialize_entry("thoughtSignature", signature)?;
+                }
                 map.end()
             }
             Self::FunctionResponse {
@@ -322,12 +334,18 @@ impl Serialize for Part<'_> {
             Self::Native {
                 value,
                 strip_signature,
+                sentinel_signature,
             } => {
                 let mut map = serializer.serialize_map(None)?;
                 for (key, value) in *value {
-                    if !(*strip_signature && key == "thoughtSignature") {
+                    if !((*strip_signature || sentinel_signature.is_some())
+                        && key == "thoughtSignature")
+                    {
                         map.serialize_entry(key, value)?;
                     }
+                }
+                if let Some(signature) = sentinel_signature {
+                    map.serialize_entry("thoughtSignature", signature)?;
                 }
                 map.end()
             }

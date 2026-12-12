@@ -588,3 +588,147 @@ async fn exact_same_model_redacted_reasoning_replays_authoritative_block() {
 mod common;
 
 use common::Anthropic;
+
+/// A Claude tool turn captured from `claude-sonnet-4-5` with signed and redacted thinking.
+fn sonnet_tool_turn(server: &MockServer) -> HistoryTurn {
+    let scope = common::expected_native_context_scope(
+        "anthropic",
+        "oven.anthropic.messages",
+        &server.uri(),
+        "claude-sonnet-4-5",
+        None,
+        None,
+    );
+    let replay = NativeReplayArtifact::capture(
+        AdapterId::new("oven.anthropic.messages"),
+        scope,
+        serde_json::json!({
+            "format":"oven.anthropic.messages.assistant.v3",
+            "message":{"role":"assistant","content":[
+                {"type":"thinking","thinking":"","signature":"signed"},
+                {"type":"redacted_thinking","data":"opaque"},
+                {"type":"tool_use","id":"call","name":"inspect","input":{}}
+            ]},
+            "stop_reason":"tool_use",
+            "stop_sequence":null
+        }),
+    )
+    .unwrap();
+    let redacted = ReasoningPart {
+        text: String::new(),
+        metadata: Some(BTreeMap::from([(
+            "anthropic.redacted".into(),
+            serde_json::json!("opaque"),
+        )])),
+    };
+    let mut finish = Finish::new(Default::default(), FinishReason::ToolCalls);
+    finish.native_replay = Some(replay);
+    HistoryTurn::assistant(CompletedTurn::new(
+        AssistantMessage::new(vec![
+            AssistantPart::Reasoning(ReasoningPart::new("")),
+            AssistantPart::Reasoning(redacted),
+            AssistantPart::ToolCall(oven_sdk::ToolCallPart::new(
+                "call",
+                "inspect",
+                serde_json::json!({}),
+            )),
+        ]),
+        finish,
+    ))
+}
+
+fn tool_result() -> HistoryTurn {
+    HistoryTurn::tool(oven_sdk::ToolMessage::new(vec![
+        oven_sdk::ToolResultPart::new("call", oven_sdk::ToolContent::Text("done".into())),
+    ]))
+}
+
+async fn sent_messages(
+    server: &MockServer,
+    model_id: &str,
+    history: Vec<HistoryTurn>,
+) -> serde_json::Value {
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(terminal_response()))
+        .mount(server)
+        .await;
+    Anthropic::builder()
+        .base_url(server.uri())
+        .build()
+        .unwrap()
+        .model(model_id)
+        .stream(Request::new(history), AbortSignal::default())
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+    body["messages"].clone()
+}
+
+#[tokio::test]
+async fn model_switch_passes_another_models_thinking_back_unchanged() {
+    let expected = serde_json::json!([
+        {"type":"thinking","thinking":"","signature":"signed"},
+        {"type":"redacted_thinking","data":"opaque"},
+        {"type":"tool_use","id":"call","name":"inspect","input":{}}
+    ]);
+    for model_id in ["claude-opus-4-5", "claude-sonnet-4-5"] {
+        let server = MockServer::start().await;
+        let mid_loop = sent_messages(
+            &server,
+            model_id,
+            vec![sonnet_tool_turn(&server), tool_result()],
+        )
+        .await;
+        assert_eq!(mid_loop[0]["content"], expected, "{model_id}");
+        let server = MockServer::start().await;
+        let older = sent_messages(
+            &server,
+            model_id,
+            vec![
+                sonnet_tool_turn(&server),
+                tool_result(),
+                HistoryTurn::user(UserMessage::new(vec![oven_sdk::InputPart::Text(
+                    TextPart::new("next"),
+                )])),
+            ],
+        )
+        .await;
+        assert_eq!(older[0]["content"], expected, "{model_id}");
+    }
+}
+
+#[tokio::test]
+async fn tool_loop_from_another_provider_continues_as_text_and_tool_use() {
+    let server = MockServer::start().await;
+    let scope = NativeContextScope::new(
+        oven_sdk::ProviderId::new("openai"),
+        oven_sdk::ModelId::new("gpt-6.2-sol"),
+        ResourceId::new("openai-resource").unwrap(),
+    )
+    .unwrap();
+    let foreign = NativeReplayArtifact::capture(
+        AdapterId::new("oven.openai.responses"),
+        scope,
+        serde_json::json!({"format":"oven.openai.responses.output.v1","output":[]}),
+    )
+    .unwrap();
+    let mut finish = Finish::new(Default::default(), FinishReason::ToolCalls);
+    finish.native_replay = Some(foreign);
+    let turn = HistoryTurn::assistant(CompletedTurn::new(
+        AssistantMessage::new(vec![
+            AssistantPart::Reasoning(ReasoningPart::new("summary")),
+            AssistantPart::ToolCall(oven_sdk::ToolCallPart::new(
+                "call",
+                "inspect",
+                serde_json::json!({}),
+            )),
+        ]),
+        finish,
+    ));
+    let messages = sent_messages(&server, "claude-sonnet-4-5", vec![turn, tool_result()]).await;
+    assert_eq!(
+        messages[0]["content"],
+        serde_json::json!([{"type":"tool_use","id":"call","name":"inspect","input":{}}])
+    );
+}

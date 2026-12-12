@@ -177,7 +177,9 @@ endpoints, model identities, and changed or absent deployment revisions. These
 scope differences are not eligibility gates. OpenAI and Azure standard formats
 are decoded explicitly; unknown custom formats are not inferred.
 Responses encrypted reasoning requires equal known effective wire model IDs
-and target format support. Integrity checks remain mandatory. An ordinary
+and target format support; after a switch to another deployment model, the
+turn is rebuilt without its reasoning and without provider item IDs, as in the
+OpenAI crate. Integrity checks remain mandatory. An ordinary
 fingerprint or tool call does not imply required encrypted continuation state:
 tool-only history may normalize, but missing or altered required state fails
 closed. See the [core replay policy](../oven-sdk/README.md#native-replay-policy).

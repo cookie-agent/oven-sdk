@@ -104,6 +104,8 @@ pub(crate) enum TextFormat<'a> {
 pub(crate) enum Item<'a> {
     Typed(TypedItem<'a>),
     Native(&'a JsonValue),
+    /// A replayed provider item rebuilt for this request.
+    NativeOwned(JsonValue),
 }
 
 #[derive(Serialize)]
@@ -250,6 +252,7 @@ impl Item<'_> {
     pub(crate) fn size_hint(&self) -> usize {
         match self {
             Self::Native(value) => json_size_hint(value),
+            Self::NativeOwned(value) => json_size_hint(value),
             Self::Typed(TypedItem::Message { content, .. }) => {
                 64 + content.iter().map(Content::size_hint).sum::<usize>()
             }

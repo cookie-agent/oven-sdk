@@ -1280,3 +1280,181 @@ async fn aggregate_media_count_limits_are_enforced_before_dispatch() {
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+/// A Gemini 3 parallel tool turn whose first call carries the model's signature.
+async fn signed_tool_turn(server: &MockServer, model_id: &str) -> CompletedTurn {
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!(
+                    "data: {}\n\n",
+                    json!({
+                        "candidates":[{"content":{"parts":[
+                            {"functionCall":{"name":"lookup","args":{"index":0}},"thoughtSignature":"source-signature"},
+                            {"functionCall":{"name":"lookup","args":{"index":1}}}
+                        ]},"finishReason":"STOP"}]
+                    })
+                )),
+        )
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    model(server.uri(), model_id)
+        .complete(Request::new(Vec::new()), AbortSignal::default())
+        .await
+        .unwrap()
+        .turn
+}
+
+fn results_for(turn: &CompletedTurn) -> HistoryTurn {
+    HistoryTurn::tool(ToolMessage::new(
+        turn.message
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                AssistantPart::ToolCall(call) => Some(ToolResultPart::new(
+                    call.id.clone(),
+                    ToolContent::Json(json!({"ok":true})),
+                )),
+                _ => None,
+            })
+            .collect(),
+    ))
+}
+
+async fn sent_model_parts(model_id: &str, history: Vec<HistoryTurn>) -> serde_json::Value {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(terminal_sse("continued")),
+        )
+        .mount(&server)
+        .await;
+    let result = model(server.uri(), model_id)
+        .complete(Request::new(history), AbortSignal::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.request.replay.decisions[0].disposition,
+        ReplayDisposition::Replayed
+    );
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    body["contents"][1]["parts"].clone()
+}
+
+#[tokio::test]
+async fn tool_turn_from_another_model_replays_with_the_documented_sentinel_only_in_the_current_turn()
+ {
+    let source = MockServer::start().await;
+    let turn = signed_tool_turn(&source, "gemini-3.1-pro").await;
+    let start = || {
+        HistoryTurn::user(UserMessage::new(vec![InputPart::Text(TextPart::new(
+            "start",
+        ))]))
+    };
+    let signatures = |parts: &serde_json::Value| {
+        parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part.get("thoughtSignature").cloned())
+            .collect::<Vec<_>>()
+    };
+
+    let mid_loop = sent_model_parts(
+        "gemini-3.5-flash",
+        vec![
+            start(),
+            HistoryTurn::assistant(turn.clone()),
+            results_for(&turn),
+        ],
+    )
+    .await;
+    assert_eq!(
+        signatures(&mid_loop),
+        [Some(json!("skip_thought_signature_validator")), None]
+    );
+
+    let older = sent_model_parts(
+        "gemini-3.5-flash",
+        vec![
+            start(),
+            HistoryTurn::assistant(turn.clone()),
+            results_for(&turn),
+            start(),
+        ],
+    )
+    .await;
+    assert_eq!(signatures(&older), [None, None]);
+
+    let same_model = sent_model_parts(
+        "gemini-3.1-pro",
+        vec![
+            start(),
+            HistoryTurn::assistant(turn.clone()),
+            results_for(&turn),
+        ],
+    )
+    .await;
+    assert_eq!(
+        signatures(&same_model),
+        [Some(json!("source-signature")), None]
+    );
+}
+
+#[tokio::test]
+async fn server_tool_parts_from_another_model_are_dropped_with_their_signatures() {
+    let source = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!(
+                    "data: {}\n\n",
+                    json!({
+                        "candidates":[{"content":{"parts":[
+                            {"executableCode":{"language":"PYTHON","code":"1"},"thoughtSignature":"source-signature"},
+                            {"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1"}},
+                            {"functionCall":{"name":"lookup","args":{"index":0}}}
+                        ]},"finishReason":"STOP"}]
+                    })
+                )),
+        )
+        .mount(&source)
+        .await;
+    let source_model = model_with(
+        source.uri(),
+        "gemini-3.1-pro",
+        "models/gemini-3.1-pro",
+        full_capabilities(),
+        level_thinking(),
+        default_tools(),
+    );
+    let turn = source_model
+        .complete(Request::new(Vec::new()), AbortSignal::default())
+        .await
+        .unwrap()
+        .turn;
+    let parts = sent_model_parts(
+        "gemini-3.5-flash",
+        vec![
+            HistoryTurn::user(UserMessage::new(vec![InputPart::Text(TextPart::new(
+                "start",
+            ))])),
+            HistoryTurn::assistant(turn.clone()),
+            results_for(&turn),
+        ],
+    )
+    .await;
+    assert_eq!(
+        parts,
+        json!([{
+            "functionCall":{"id":"google-call-0","name":"lookup","args":{"index":0}},
+            "thoughtSignature":"skip_thought_signature_validator"
+        }])
+    );
+}

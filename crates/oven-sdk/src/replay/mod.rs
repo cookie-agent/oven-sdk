@@ -97,6 +97,8 @@ pub use azure_responses::{
     FINGERPRINT_KIND as AZURE_RESPONSES_FINGERPRINT_KIND, capture as azure_responses_capture,
 };
 
+use std::borrow::Cow;
+
 use crate::{AssistantPart, JsonValue, ModelError, ModelId, NativeReplayArtifact};
 
 /// Validates an entire source envelope before extracting Responses wire items.
@@ -112,10 +114,26 @@ pub fn responses_items<'a>(
     }
 }
 
+/// Whether `artifact` records the wire model it was captured from and `target`
+/// is a different model. Unknown provenance is not evidence of a switch, so
+/// callers keep their same-model strictness for it.
+#[must_use]
+pub fn model_switched(artifact: &NativeReplayArtifact, target: &ModelId) -> bool {
+    artifact
+        .source_wire_model_id()
+        .is_some_and(|source| source != target)
+}
+
 /// Filters encrypted reasoning only after source integrity/semantic validation.
-/// Function-call continuations cannot silently lose their associated encrypted state.
 ///
-/// The returned items borrow from the validated artifact payload so callers can
+/// Encrypted reasoning is replayed only to the model that produced it. When it
+/// is excluded from a turn that another known model produced, the turn is
+/// rebuilt as client-constructed history: every reasoning item is dropped and
+/// messages and function calls go without their provider item IDs, so no item
+/// still asks for a reasoning item it was paired with. Without a known model
+/// switch, a function-call turn cannot lose its encrypted state silently.
+///
+/// Unchanged items borrow from the validated artifact payload so callers can
 /// serialize them without copying.
 pub fn eligible_responses_items<'a>(
     artifact: &NativeReplayArtifact,
@@ -123,41 +141,87 @@ pub fn eligible_responses_items<'a>(
     reasoning_supported: bool,
     items: &'a [JsonValue],
     warnings: &mut Vec<String>,
-) -> Result<Vec<&'a JsonValue>, ModelError> {
+) -> Result<Vec<Cow<'a, JsonValue>>, ModelError> {
     let same_model = artifact.source_wire_model_id() == Some(target);
     // Compaction state is the model's own, like encrypted reasoning; another
     // model continues from the turns it summarized instead.
     let kept = items
         .iter()
-        .filter(|item| {
-            same_model || item.get("type").and_then(JsonValue::as_str) != Some("compaction")
-        })
+        .filter(|item| same_model || item_type(item) != Some("compaction"))
         .collect::<Vec<_>>();
-    let before = kept.len();
-    let items = kept
-        .into_iter()
-        .filter(|item| {
-            item.get("type").and_then(JsonValue::as_str) != Some("reasoning")
-                || reasoning_supported
-                    && (item
-                        .get("encrypted_content")
-                        .and_then(JsonValue::as_str)
-                        .is_none_or(str::is_empty)
-                        || same_model)
-        })
-        .collect::<Vec<_>>();
-    if items.len() != before {
-        if items
-            .iter()
-            .any(|item| item.get("type").and_then(JsonValue::as_str) == Some("function_call"))
-        {
-            return Err(ModelError::replay(
-                "reasoning continuation cannot omit ineligible native reasoning state",
-            ));
-        }
-        warnings.push("native reasoning excluded: target format support or equal known wire model_id is required for encrypted reasoning".into());
+    let ineligible = |item: &JsonValue| {
+        item_type(item) == Some("reasoning")
+            && !(reasoning_supported
+                && (item
+                    .get("encrypted_content")
+                    .and_then(JsonValue::as_str)
+                    .is_none_or(str::is_empty)
+                    || same_model))
+    };
+    if !kept.iter().any(|item| ineligible(item)) {
+        return Ok(kept.into_iter().map(Cow::Borrowed).collect());
     }
-    Ok(items)
+    if model_switched(artifact, target) {
+        warn_model_switch(warnings);
+        return Ok(kept
+            .into_iter()
+            .filter_map(|item| match item_type(item) {
+                Some("reasoning") => None,
+                Some("function_call") => {
+                    let mut call = item.clone();
+                    if let Some(object) = call.as_object_mut() {
+                        object.remove("id");
+                    }
+                    Some(Cow::Owned(call))
+                }
+                Some("message") => Some(Cow::Owned(client_message(item))),
+                _ => Some(Cow::Borrowed(item)),
+            })
+            .collect());
+    }
+    if kept
+        .iter()
+        .any(|item| item_type(item) == Some("function_call"))
+    {
+        return Err(ModelError::replay(
+            "reasoning continuation cannot omit ineligible native reasoning state",
+        ));
+    }
+    warnings.push("native reasoning excluded: target format support or equal known wire model_id is required for encrypted reasoning".into());
+    Ok(kept
+        .into_iter()
+        .filter(|item| !ineligible(item))
+        .map(Cow::Borrowed)
+        .collect())
+}
+
+fn item_type(item: &JsonValue) -> Option<&str> {
+    item.get("type").and_then(JsonValue::as_str)
+}
+
+/// A validated assistant output message as an input message without an item
+/// ID or status: its role, its output text, and its phase.
+fn client_message(item: &JsonValue) -> JsonValue {
+    let content = item
+        .get("content")
+        .and_then(JsonValue::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text"))
+                .map(|text| serde_json::json!({"type":"output_text","text":text}))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut message = serde_json::json!({
+        "type": "message",
+        "role": item.get("role").cloned().unwrap_or_else(|| "assistant".into()),
+        "content": content,
+    });
+    if let Some(phase) = item.get("phase").filter(|phase| !phase.is_null()) {
+        message["phase"] = phase.clone();
+    }
+    message
 }
 
 fn sha256_hex(value: &[u8]) -> String {
@@ -192,6 +256,15 @@ pub enum BlockFormat {
 }
 
 /// Applies block-specific eligibility without using origin/routing fingerprints.
+///
+/// Messages and Converse redacted reasoning from another known model is passed
+/// back unchanged, as Anthropic documents for model switches: the API drops
+/// blocks the target cannot read. Thought signatures go only to the model that
+/// produced them. When ineligible state is omitted from a tool turn another
+/// known model produced, the turn is kept without it: Converse drops all of the
+/// turn's reasoning rather than part of it, and generateContent drops the
+/// server-tool parts whose replay needs the stripped signatures. Without a
+/// known model switch, a tool turn cannot lose its reasoning state silently.
 pub fn eligible_blocks(
     artifact: &NativeReplayArtifact,
     target: &ModelId,
@@ -201,13 +274,13 @@ pub fn eligible_blocks(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<JsonValue>, ModelError> {
     let encrypted_allowed = reasoning_supported
-        && artifact.source_wire_model_id() == Some(target)
-        && !matches!(
-            format,
-            BlockFormat::Converse {
-                redacted_reasoning: false
+        && match format {
+            BlockFormat::Messages => artifact.source_wire_model_id().is_some(),
+            BlockFormat::Converse { redacted_reasoning } => {
+                redacted_reasoning && artifact.source_wire_model_id().is_some()
             }
-        );
+            BlockFormat::GenerateContent { .. } => artifact.source_wire_model_id() == Some(target),
+        };
     let mut omitted = false;
     let mut has_calls = false;
     let mut eligible = Vec::new();
@@ -338,14 +411,43 @@ pub fn eligible_blocks(
         }
     }
     if omitted {
-        if has_calls {
+        if !has_calls {
+            warnings.push("native reasoning excluded: target support or equal known wire model_id is required for encrypted reasoning".into());
+        } else if model_switched(artifact, target) {
+            match format {
+                BlockFormat::Messages => {}
+                BlockFormat::Converse { .. } => {
+                    eligible.retain(|block| block.get("reasoningContent").is_none());
+                }
+                BlockFormat::GenerateContent { .. } => {
+                    eligible.retain(|block| {
+                        block.get("text").is_some() || block.get("functionCall").is_some()
+                    });
+                }
+            }
+            warn_model_switch(warnings);
+        } else {
             return Err(ModelError::replay(
                 "native tool continuation cannot omit ineligible reasoning state",
             ));
         }
-        warnings.push("native reasoning excluded: target support or equal known wire model_id is required for encrypted reasoning".into());
     }
     Ok(eligible)
+}
+
+/// Warning for turns from another model replayed without the reasoning state
+/// the target cannot use.
+pub const SWITCHED_MODEL_WARNING: &str = "native reasoning excluded: turns from another model were replayed without the reasoning state this model cannot use";
+
+/// Adds [`SWITCHED_MODEL_WARNING`] to a request's warnings once, however many
+/// turns another model produced.
+pub fn warn_model_switch(warnings: &mut Vec<String>) {
+    if !warnings
+        .iter()
+        .any(|warning| warning == SWITCHED_MODEL_WARNING)
+    {
+        warnings.push(SWITCHED_MODEL_WARNING.into());
+    }
 }
 
 #[cfg(test)]
@@ -386,7 +488,7 @@ mod tests {
         ];
         for (known, target, expected) in [
             (true, "same-model", 3),
-            (true, "different-model", 2),
+            (true, "different-model", 3),
             (false, "same-model", 2),
         ] {
             let filtered = eligible_blocks(
@@ -404,14 +506,15 @@ mod tests {
     }
 
     #[test]
-    fn filtered_encrypted_tool_continuation_and_unknown_custom_semantics_fail_closed() {
+    fn filtered_encrypted_tool_continuation_without_known_switch_and_unknown_custom_semantics_fail_closed()
+     {
         let blocks = vec![
             serde_json::json!({"type":"redacted_thinking","data":"opaque"}),
             serde_json::json!({"type":"tool_use","id":"call","name":"inspect","input":{}}),
         ];
         assert!(
             eligible_blocks(
-                &artifact(true),
+                &artifact(false),
                 &ModelId::new("different"),
                 BlockFormat::Messages,
                 true,
@@ -431,5 +534,121 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn switched(blocks: Vec<JsonValue>, format: BlockFormat, reasoning: bool) -> Vec<JsonValue> {
+        eligible_blocks(
+            &artifact(true),
+            &ModelId::new("other-model"),
+            format,
+            reasoning,
+            blocks,
+            &mut vec![],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tool_turns_from_another_model_keep_their_calls() {
+        let call = serde_json::json!({"type":"tool_use","id":"call","name":"inspect","input":{}});
+        let thinking = vec![
+            serde_json::json!({"type":"thinking","thinking":"","signature":"signed"}),
+            serde_json::json!({"type":"redacted_thinking","data":"opaque"}),
+            call.clone(),
+        ];
+        assert_eq!(
+            switched(thinking.clone(), BlockFormat::Messages, true),
+            thinking
+        );
+        assert_eq!(switched(thinking, BlockFormat::Messages, false), [call]);
+
+        let tool_use =
+            serde_json::json!({"toolUse":{"toolUseId":"call","name":"inspect","input":{}}});
+        let converse = vec![
+            serde_json::json!({"reasoningContent":{"reasoningText":{"text":"t","signature":"s"}}}),
+            serde_json::json!({"reasoningContent":{"redactedContent":"opaque"}}),
+            tool_use.clone(),
+        ];
+        let redacted = BlockFormat::Converse {
+            redacted_reasoning: true,
+        };
+        assert_eq!(switched(converse.clone(), redacted, true), converse);
+        let plain = BlockFormat::Converse {
+            redacted_reasoning: false,
+        };
+        assert_eq!(switched(converse, plain, true), [tool_use]);
+
+        let parts = vec![
+            serde_json::json!({"text":"t","thought":true}),
+            serde_json::json!({"functionCall":{"name":"inspect","args":{}},"thoughtSignature":"sig"}),
+            serde_json::json!({"executableCode":{"language":"PYTHON","code":"1"}}),
+        ];
+        assert_eq!(
+            switched(
+                parts,
+                BlockFormat::GenerateContent {
+                    provider_tools: true
+                },
+                true
+            ),
+            [
+                serde_json::json!({"text":"t","thought":true}),
+                serde_json::json!({"functionCall":{"name":"inspect","args":{}}}),
+            ]
+        );
+    }
+
+    #[test]
+    fn responses_turns_from_another_model_are_rebuilt_without_item_ids() {
+        let items = vec![
+            serde_json::json!({"type":"reasoning","id":"rs","summary":[],"encrypted_content":"opaque"}),
+            serde_json::json!({"type":"message","id":"msg","status":"completed","role":"assistant","phase":null,
+                "content":[{"type":"output_text","text":"hi","annotations":[],"logprobs":[]}]}),
+            serde_json::json!({"type":"function_call","id":"fc","call_id":"call","name":"inspect","arguments":"{}"}),
+        ];
+        let mut warnings = vec![];
+        let rebuilt = eligible_responses_items(
+            &artifact(true),
+            &ModelId::new("other-model"),
+            true,
+            &items,
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(
+            rebuilt
+                .iter()
+                .map(|item| item.as_ref().clone())
+                .collect::<Vec<_>>(),
+            [
+                serde_json::json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}),
+                serde_json::json!({"type":"function_call","call_id":"call","name":"inspect","arguments":"{}"}),
+            ]
+        );
+        assert_eq!(warnings, [SWITCHED_MODEL_WARNING]);
+        let same = eligible_responses_items(
+            &artifact(true),
+            &ModelId::new("same-model"),
+            true,
+            &items,
+            &mut vec![],
+        )
+        .unwrap();
+        assert!(same.iter().all(|item| matches!(item, Cow::Borrowed(_))));
+        assert_eq!(same.len(), 3);
+        for (known, reasoning, target) in
+            [(false, true, "other-model"), (true, false, "same-model")]
+        {
+            assert!(
+                eligible_responses_items(
+                    &artifact(known),
+                    &ModelId::new(target),
+                    reasoning,
+                    &items,
+                    &mut vec![]
+                )
+                .is_err()
+            );
+        }
     }
 }

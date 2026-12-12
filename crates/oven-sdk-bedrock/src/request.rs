@@ -1444,9 +1444,10 @@ fn semantic_content_matches(content: &[JsonValue], normalized: &[AssistantPart])
 /// Applies Converse block eligibility to validated replay blocks without copying them.
 ///
 /// Mirrors `oven_sdk::replay::eligible_blocks` with `BlockFormat::Converse`: reasoning needs
-/// target reasoning support, redacted reasoning additionally needs target redacted-reasoning
-/// support and the same known wire model, and a tool continuation cannot silently lose
-/// reasoning state.
+/// target reasoning support, and redacted reasoning additionally needs target
+/// redacted-reasoning support and a known source wire model. A tool turn another known model
+/// produced drops all of its reasoning when any of it is ineligible; otherwise a tool
+/// continuation cannot silently lose reasoning state.
 fn eligible_blocks<'a>(
     artifact: &NativeReplayArtifact,
     target: &ModelId,
@@ -1455,9 +1456,8 @@ fn eligible_blocks<'a>(
     blocks: &'a [JsonValue],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<&'a serde_json::Map<String, JsonValue>>, ModelError> {
-    let encrypted_allowed = reasoning_supported
-        && artifact.source_wire_model_id() == Some(target)
-        && redacted_reasoning;
+    let encrypted_allowed =
+        reasoning_supported && artifact.source_wire_model_id().is_some() && redacted_reasoning;
     let mut omitted = false;
     let mut has_calls = false;
     let mut eligible = Vec::with_capacity(blocks.len());
@@ -1487,12 +1487,16 @@ fn eligible_blocks<'a>(
         }
     }
     if omitted {
-        if has_calls {
+        if !has_calls {
+            warnings.push("native reasoning excluded: target support or equal known wire model_id is required for encrypted reasoning".into());
+        } else if oven_sdk::replay::model_switched(artifact, target) {
+            eligible.retain(|block| !block.contains_key("reasoningContent"));
+            oven_sdk::replay::warn_model_switch(warnings);
+        } else {
             return Err(ModelError::replay(
                 "native tool continuation cannot omit ineligible reasoning state",
             ));
         }
-        warnings.push("native reasoning excluded: target support or equal known wire model_id is required for encrypted reasoning".into());
     }
     Ok(eligible)
 }

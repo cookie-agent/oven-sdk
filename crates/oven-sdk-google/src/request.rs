@@ -310,14 +310,26 @@ pub(crate) fn encode_request(
                                 ReplaySource::Borrowed(parts) => *parts,
                                 ReplaySource::Owned(index) => fallback_parts[*index].as_slice(),
                             };
-                            native = Some(eligible_parts(
+                            let mut parts = eligible_parts(
                                 artifact,
                                 target_model,
                                 provider_tools_supported,
                                 descriptor.capabilities.replay.reasoning,
                                 parts,
                                 &mut warnings,
-                            )?);
+                            )?;
+                            if settings.tools.current_turn_signature_sentinel
+                                && history_index >= current_turn_start
+                                && artifact
+                                    .source_wire_model_id()
+                                    .is_some_and(|source| source.as_str() != target_model)
+                                && sign_first_call_with_sentinel(&mut parts)
+                            {
+                                warnings.push(format!(
+                                    "Google replayed current-turn tool history from another model at history index {history_index}; injected the documented `skip_thought_signature_validator` sentinel"
+                                ));
+                            }
+                            native = Some(parts);
                         }
                         Err(reason) => replay.decisions.push(ReplayDecision {
                             history_index,
@@ -679,6 +691,27 @@ fn reconstructed_assistant_parts(
         }
     }
     (output, injected_sentinel, omitted_server_tools)
+}
+
+/// Gives a turn's first function call Google's documented validator-skipping
+/// signature when it carries no signature this model can verify. Returns
+/// whether it did.
+fn sign_first_call_with_sentinel(parts: &mut [Part<'_>]) -> bool {
+    let Some(Part::Native {
+        value,
+        strip_signature,
+        sentinel_signature,
+    }) = parts.iter_mut().find(
+        |part| matches!(part, Part::Native { value, .. } if value.contains_key("functionCall")),
+    )
+    else {
+        return false;
+    };
+    if !*strip_signature && value.contains_key("thoughtSignature") {
+        return false;
+    }
+    *sentinel_signature = Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR);
+    true
 }
 
 fn server_tool_context_field(part: &oven_sdk::CustomPart) -> Option<&'static str> {
@@ -1047,7 +1080,8 @@ fn validated_replay_parts<'a>(
 ///
 /// Mirrors `oven_sdk::replay::eligible_blocks` with `BlockFormat::GenerateContent`: thought
 /// signatures need target reasoning support and the same known wire model, thought parts need
-/// target reasoning support, and a tool continuation cannot silently lose reasoning state.
+/// target reasoning support. A tool turn another known model produced loses its signatures and
+/// its server-tool parts; otherwise a tool continuation cannot silently lose reasoning state.
 fn eligible_parts<'a>(
     artifact: &NativeReplayArtifact,
     target: &str,
@@ -1074,6 +1108,9 @@ fn eligible_parts<'a>(
         && artifact
             .source_wire_model_id()
             .is_some_and(|source| source.as_str() == target);
+    let switched = artifact
+        .source_wire_model_id()
+        .is_some_and(|source| source.as_str() != target);
     let mut omitted = false;
     let mut has_calls = false;
     let mut eligible = Vec::with_capacity(parts.len());
@@ -1143,16 +1180,25 @@ fn eligible_parts<'a>(
             eligible.push(Part::Native {
                 value: object,
                 strip_signature,
+                sentinel_signature: None,
             });
         }
     }
     if omitted {
-        if has_calls {
+        if !has_calls {
+            warnings.push("native reasoning excluded: target support or equal known wire model_id is required for encrypted reasoning".into());
+        } else if switched {
+            // Server-tool parts are replayed only with their own signatures.
+            eligible.retain(|part| {
+                matches!(part, Part::Native { value, .. }
+                    if value.contains_key("text") || value.contains_key("functionCall"))
+            });
+            oven_sdk::replay::warn_model_switch(warnings);
+        } else {
             return Err(ModelError::replay(
                 "native tool continuation cannot omit ineligible reasoning state",
             ));
         }
-        warnings.push("native reasoning excluded: target support or equal known wire model_id is required for encrypted reasoning".into());
     }
     Ok(eligible)
 }

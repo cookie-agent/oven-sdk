@@ -1067,8 +1067,14 @@ pub(crate) fn encode_request(
                     });
                 }
                 if content.is_none() {
-                    if descriptor.capabilities.replay.capability
-                        == oven_sdk::ReplayCapability::Required
+                    // A turn another known model produced has no thinking this model can
+                    // use; Anthropic documents it as plain `text` and `tool_use` content.
+                    let switched = turn.finish.native_replay.as_ref().is_some_and(|artifact| {
+                        oven_sdk::replay::model_switched(artifact, &descriptor.identity.model_id)
+                    });
+                    if !switched
+                        && descriptor.capabilities.replay.capability
+                            == oven_sdk::ReplayCapability::Required
                         && !request.history[index + 1..]
                             .iter()
                             .any(|turn| matches!(turn, HistoryTurn::User(_)))

@@ -470,7 +470,7 @@ async fn golden_native_replay_signed_and_redacted_reasoning() {
 }
 
 #[tokio::test]
-async fn golden_native_replay_from_other_or_unknown_model_omits_redacted() {
+async fn golden_native_replay_from_other_model_keeps_redacted_and_unknown_model_omits_it() {
     let server = server().await;
     let model = model(&server, FixtureKind::SignedReasoning);
     let content = json!([
@@ -504,6 +504,71 @@ async fn golden_native_replay_from_other_or_unknown_model_omits_redacted() {
         vec![ReplayDisposition::Replayed, ReplayDisposition::Replayed]
     );
     assert_golden("native_replay_other_or_unknown_model", &body);
+}
+
+/// A Claude tool turn from another model, its result, and optionally a new user turn.
+fn other_model_tool_loop(model: &BedrockModel, older: bool) -> Request {
+    let artifact = replay_artifact(
+        model,
+        json!([
+            {"reasoningContent":{"reasoningText":{"text":"hmm","signature":"sig"}}},
+            {"reasoningContent":{"redactedContent":"opaque"}},
+            {"toolUse":{"toolUseId":"call-1","name":"lookup","input":{"id":"z"}}}
+        ]),
+        Some("anthropic.claude-other"),
+    );
+    let mut history = vec![
+        user("Question"),
+        assistant(
+            vec![
+                AssistantPart::Reasoning(ReasoningPart::new("hmm")),
+                tool_call("call-1", "lookup", json!({"id":"z"})),
+            ],
+            Some(artifact),
+        ),
+        HistoryTurn::tool(ToolMessage::new(vec![ToolResultPart::new(
+            "call-1",
+            ToolContent::Json(json!({"found":true})),
+        )])),
+    ];
+    if older {
+        history.push(user("Again"));
+    }
+    Request::new(history).with_tools(tools())
+}
+
+#[tokio::test]
+async fn golden_tool_turn_from_other_model_keeps_reasoning_on_redacted_target() {
+    let server = server().await;
+    let model = model(&server, FixtureKind::SignedReasoning);
+    for older in [false, true] {
+        let (body, replay) =
+            capture_with_replay(&server, &model, other_model_tool_loop(&model, older)).await;
+        assert_eq!(replay, vec![ReplayDisposition::Replayed]);
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"reasoningContent":{"reasoningText":{"text":"hmm","signature":"sig"}}},
+                {"reasoningContent":{"redactedContent":"opaque"}},
+                {"toolUse":{"toolUseId":"call-1","name":"lookup","input":{"id":"z"}}}
+            ])
+        );
+    }
+}
+
+#[tokio::test]
+async fn golden_tool_turn_from_other_model_drops_all_reasoning_on_unredacted_target() {
+    let server = server().await;
+    let model = model(&server, FixtureKind::UnsignedReasoning);
+    for older in [false, true] {
+        let (body, replay) =
+            capture_with_replay(&server, &model, other_model_tool_loop(&model, older)).await;
+        assert_eq!(replay, vec![ReplayDisposition::Replayed]);
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{"toolUse":{"toolUseId":"call-1","name":"lookup","input":{"id":"z"}}}])
+        );
+    }
 }
 
 #[tokio::test]

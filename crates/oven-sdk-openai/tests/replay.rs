@@ -922,3 +922,178 @@ async fn compatible_chat_replay_round_trips_configured_reasoning_wire_field() {
         assert!(body["messages"][0].get(other_field).is_none());
     }
 }
+
+/// One Responses turn from `gpt-6.2-sol`: encrypted reasoning, commentary,
+/// then a function call paired with that reasoning by its item ID.
+fn tool_turn_document() -> String {
+    let output = serde_json::json!([
+        {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque-sol"},
+        {"type":"message","id":"msg_1","status":"completed","role":"assistant","phase":"commentary",
+         "content":[{"type":"output_text","text":"checking","annotations":[],"logprobs":[]}]},
+        {"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{\"q\":1}"}
+    ]);
+    let mut document = String::new();
+    for (index, item) in output.as_array().unwrap().iter().enumerate() {
+        document += &format!(
+            "data: {}\n\n",
+            serde_json::json!({"type":"response.output_item.done","output_index":index,"item":item})
+        );
+    }
+    document += &format!(
+        "data: {}\n\n",
+        serde_json::json!({"type":"response.completed","response":{"status":"completed","output":output}})
+    );
+    document
+}
+
+async fn sol_tool_turn() -> CompletedTurn {
+    let server = MockServer::start().await;
+    common::mount(&server, "/responses", tool_turn_document()).await;
+    common::official_responses(&server, "gpt-6.2-sol")
+        .complete(Request::new(Vec::new()), AbortSignal::default())
+        .await
+        .unwrap()
+        .turn
+}
+
+fn tool_result() -> HistoryTurn {
+    HistoryTurn::tool(oven_sdk::ToolMessage::new(vec![
+        oven_sdk::ToolResultPart::new("call_1", oven_sdk::ToolContent::Text("found".into())),
+    ]))
+}
+
+async fn sent_input(model_id: &str, history: Vec<HistoryTurn>) -> Vec<serde_json::Value> {
+    let server = MockServer::start().await;
+    common::mount(&server, "/responses", common::responses_document("ok")).await;
+    common::official_responses(&server, model_id)
+        .stream(Request::new(history), AbortSignal::default())
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    body["input"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn responses_model_switch_mid_tool_loop_drops_reasoning_and_item_ids() {
+    let turn = sol_tool_turn().await;
+    let input = sent_input(
+        "gpt-6.3-astra",
+        vec![HistoryTurn::assistant(turn), tool_result()],
+    )
+    .await;
+    assert_eq!(
+        input,
+        vec![
+            serde_json::json!({"type":"message","role":"assistant","phase":"commentary",
+                "content":[{"type":"output_text","text":"checking"}]}),
+            serde_json::json!({"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":1}"}),
+            serde_json::json!({"type":"function_call_output","call_id":"call_1","output":"found"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn responses_model_switch_rebuilds_older_tool_turns_too() {
+    let turn = sol_tool_turn().await;
+    let input = sent_input(
+        "gpt-6.3-astra",
+        vec![
+            HistoryTurn::assistant(turn),
+            tool_result(),
+            HistoryTurn::user(oven_sdk::UserMessage::new(vec![oven_sdk::InputPart::Text(
+                TextPart::new("next"),
+            )])),
+        ],
+    )
+    .await;
+    assert!(
+        input
+            .iter()
+            .all(|item| item.get("id").is_none() && item["type"] != "reasoning")
+    );
+    assert_eq!(input.len(), 4);
+}
+
+#[tokio::test]
+async fn responses_same_model_tool_loop_replays_native_items_unchanged() {
+    let turn = sol_tool_turn().await;
+    let input = sent_input(
+        "gpt-6.2-sol",
+        vec![HistoryTurn::assistant(turn), tool_result()],
+    )
+    .await;
+    let ids = input
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["rs_1", "msg_1", "fc_1"]);
+    assert_eq!(input[0]["encrypted_content"], "opaque-sol");
+}
+
+#[tokio::test]
+async fn responses_invalid_artifact_from_another_model_reconstructs_calls_without_item_ids() {
+    let turn = sol_tool_turn().await;
+    let original = turn.finish.native_replay.as_ref().unwrap();
+    let mut forged = with_payload(&turn, serde_json::json!({"format":"unknown"}));
+    forged.finish.native_replay = forged.finish.native_replay.map(|artifact| {
+        artifact
+            .with_source_wire_model_id(original.source_wire_model_id().unwrap().clone())
+            .unwrap()
+    });
+    let input = sent_input(
+        "gpt-6.3-astra",
+        vec![HistoryTurn::assistant(forged.clone()), tool_result()],
+    )
+    .await;
+    let call = input
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call["call_id"], "call_1");
+    assert!(call.get("id").is_none());
+
+    let server = MockServer::start().await;
+    common::mount(&server, "/responses", common::responses_document("ok")).await;
+    let error = common::official_responses(&server, "gpt-6.2-sol")
+        .stream(
+            Request::new(vec![HistoryTurn::assistant(forged), tool_result()]),
+            AbortSignal::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ModelErrorKind::Replay);
+    assert!(
+        error
+            .message
+            .contains("requires valid native reasoning state")
+    );
+}
+
+#[tokio::test]
+async fn model_switch_warns_once_however_many_turns_it_rebuilds() {
+    let turn = sol_tool_turn().await;
+    let server = MockServer::start().await;
+    common::mount(&server, "/responses", common::responses_document("ok")).await;
+    let response = common::official_responses(&server, "gpt-6.3-astra")
+        .complete(
+            Request::new(vec![
+                HistoryTurn::assistant(turn.clone()),
+                tool_result(),
+                HistoryTurn::assistant(turn),
+                tool_result(),
+            ]),
+            AbortSignal::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .turn
+            .warnings
+            .iter()
+            .filter(|warning| warning.as_str() == oven_sdk::replay::SWITCHED_MODEL_WARNING)
+            .count(),
+        1
+    );
+}

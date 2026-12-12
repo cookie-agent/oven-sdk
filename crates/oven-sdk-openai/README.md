@@ -201,10 +201,13 @@ subsets; unknown custom formats are not guessed. Source payload integrity,
 ordered content, and normalized semantics must still validate.
 
 Responses `encrypted_content` requires equal known effective wire model IDs and
-target reasoning support. Portable message siblings can survive exclusion of
-ineligible encrypted reasoning when no required continuation is lost. Ordinary
-tool-only history can normalize without an artifact; required native reasoning
-or signature state cannot. Missing source identity or legacy missing evidence
+target reasoning support. After a switch to another model, a turn whose
+encrypted reasoning is excluded drops its reasoning items and sends its
+messages and function calls without provider item IDs (`call_id` only), which
+needs no reasoning pairing, mid tool loop or not. For the same model, portable
+message siblings can survive exclusion of ineligible encrypted reasoning when
+no required continuation is lost. Ordinary tool-only history can normalize
+without an artifact; required native reasoning or signature state cannot. Missing source identity or legacy missing evidence
 does not provide magic recovery. The target can reject eligible crypto even for
 the same wire ID, and the SDK never retries an HTTP 400 by stripping reasoning.
 See the [core replay policy](../oven-sdk/README.md#native-replay-policy).

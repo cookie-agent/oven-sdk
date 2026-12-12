@@ -87,11 +87,16 @@ context compaction or accept native context windows.
   consistent with function responses.
 - Opaque `thoughtSignature` state requires equal known effective wire model IDs
   from the actual resource, not a local alias. If a captured call required that
-  state, persistence retains evidence of the requirement: dropping, corrupting,
-  or filtering the artifact fails closed, not as unsigned tool reconstruction.
-  Ordinary calls without required state can normalize; legacy missing evidence
-  does not recreate signatures. Portable sibling parts survive filtering when
-  safe. See the [core replay policy](../oven-sdk/README.md#native-replay-policy).
+  state, persistence retains evidence of the requirement: for the same model,
+  dropping, corrupting, or filtering the artifact fails closed, not as unsigned
+  tool reconstruction. A turn another known model produced replays without its
+  signatures and server-tool parts; with required replay, the first function
+  call of a current-turn tool turn carries Google's documented
+  `skip_thought_signature_validator`, also when the turn is rebuilt from
+  another provider's history. Ordinary calls without required state can
+  normalize; legacy missing evidence does not recreate signatures. Portable
+  sibling parts survive filtering when safe. See the
+  [core replay policy](../oven-sdk/README.md#native-replay-policy).
 - Client functions use `parametersJsonSchema` with an exact object-only root and
   validated local `#/$defs/` references.
 - Recognized cached-content resources must match the explicitly configured project

@@ -18,6 +18,10 @@
           "type": "thinking"
         },
         {
+          "data": "opaque",
+          "type": "redacted_thinking"
+        },
+        {
           "text": "Answer",
           "type": "text"
         }

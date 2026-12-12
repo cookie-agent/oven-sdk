@@ -49,7 +49,10 @@ codec without configured authentication; its `OpenAiNoAuth` still carries the
 optional organization and project headers. No attribution wrapper is needed.
 Current replay preserves standard supported blocks across routing and identity
 changes; encrypted reasoning additionally requires equal known effective wire
-model IDs. Required continuation state cannot silently normalize away. See the
+model IDs. A switch to another model always yields a valid request: state the
+new model cannot use is dropped and its turns are rebuilt in a documented form.
+For the same model, required continuation state cannot silently normalize away.
+See the
 [native replay policy](crates/oven-sdk/README.md#native-replay-policy) for format
 support, legacy evidence, target rejection, and separate compaction scopes.
 

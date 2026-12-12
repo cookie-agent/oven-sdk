@@ -142,8 +142,10 @@ fn semantic_content_matches(content: &[JsonValue], normalized: &[AssistantPart])
 /// Applies Messages block eligibility to validated replay blocks without copying them.
 ///
 /// Mirrors `oven_sdk::replay::eligible_blocks` with `BlockFormat::Messages`: thinking needs
-/// target reasoning support, redacted thinking additionally needs the same known wire model,
-/// and a tool continuation cannot silently lose reasoning state.
+/// target reasoning support, and redacted thinking additionally needs a known source wire
+/// model. Thinking from another model goes back unchanged, as Anthropic documents for model
+/// switches. A tool turn loses its thinking only when another known model produced it and the
+/// target has no reasoning support; otherwise it cannot silently lose reasoning state.
 pub(crate) fn eligible_blocks<'a>(
     artifact: &NativeReplayArtifact,
     target: &ModelId,
@@ -151,7 +153,7 @@ pub(crate) fn eligible_blocks<'a>(
     blocks: &'a [JsonValue],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<NativeBlock<'a>>, ModelError> {
-    let encrypted_allowed = reasoning_supported && artifact.source_wire_model_id() == Some(target);
+    let encrypted_allowed = reasoning_supported && artifact.source_wire_model_id().is_some();
     let mut omitted = false;
     let mut has_calls = false;
     let mut eligible = Vec::with_capacity(blocks.len());
@@ -180,12 +182,15 @@ pub(crate) fn eligible_blocks<'a>(
         }
     }
     if omitted {
-        if has_calls {
+        if !has_calls {
+            warnings.push("native reasoning excluded: target support or equal known wire model_id is required for encrypted reasoning".into());
+        } else if oven_sdk::replay::model_switched(artifact, target) {
+            oven_sdk::replay::warn_model_switch(warnings);
+        } else {
             return Err(ModelError::replay(
                 "native tool continuation cannot omit ineligible reasoning state",
             ));
         }
-        warnings.push("native reasoning excluded: target support or equal known wire model_id is required for encrypted reasoning".into());
     }
     Ok(eligible)
 }

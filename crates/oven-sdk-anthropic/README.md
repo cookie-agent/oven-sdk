@@ -219,10 +219,14 @@ and normalized semantics before deciding block eligibility; unknown custom
 formats are not guessed.
 
 Signed visible `thinking` is distinct from encrypted `redacted_thinking`.
-Supported signed thinking can cross wire-model changes; redacted state requires
-equal known effective wire model IDs and target support. Portable siblings are
-retained when safe to separate. If a tool continuation needs omitted or missing
-native reasoning, it fails closed instead of reconstructing an invalid request.
+Supported thinking, signed or redacted, goes back unchanged after a model
+switch, as Anthropic documents: the API drops the blocks the new model cannot
+read. Redacted state still requires a known source wire model and target
+support. Portable siblings are retained when safe to separate. A tool turn
+from another known model, including another provider's, continues as `text`
+and `tool_use` when its reasoning cannot be replayed. For the same model, if a
+tool continuation needs omitted or missing native reasoning, it fails closed
+instead of reconstructing an invalid request.
 Ordinary tool history without required opaque state can normalize. The target
 can reject signatures or ciphertext even when local eligibility passes; there
 is no automatic HTTP 400 retry that removes reasoning. See the

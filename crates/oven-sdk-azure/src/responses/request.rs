@@ -252,6 +252,12 @@ pub(crate) fn encode_input<'a>(
                     }
                     normalized_assistant(
                         &turn.message.content,
+                        turn.finish.native_replay.as_ref().is_some_and(|artifact| {
+                            oven_sdk::replay::model_switched(
+                                artifact,
+                                &descriptor.identity.model_id,
+                            )
+                        }),
                         &mut input,
                         &mut warnings,
                         &loaded,
@@ -364,21 +370,22 @@ type Tools<'a> = (
 
 /// A replayed native item, without the namespace of a call whose tool is not
 /// loaded in this request: an eager tool lives in the default namespace.
-fn native_item<'a>(item: &'a JsonValue, loaded: &dyn Fn(&str) -> bool) -> Item<'a> {
+fn native_item<'a>(item: Cow<'a, JsonValue>, loaded: &dyn Fn(&str) -> bool) -> Item<'a> {
     let strip = item.get("type").and_then(JsonValue::as_str) == Some("function_call")
         && item.get("namespace").is_some()
         && !item
             .get("name")
             .and_then(JsonValue::as_str)
             .is_some_and(loaded);
-    if strip {
-        let mut owned = item.clone();
-        if let Some(object) = owned.as_object_mut() {
-            object.remove("namespace");
+    match item {
+        Cow::Borrowed(item) if !strip => Item::Native(item),
+        item => {
+            let mut owned = item.into_owned();
+            if strip && let Some(object) = owned.as_object_mut() {
+                object.remove("namespace");
+            }
+            Item::NativeOwned(owned)
         }
-        Item::NativeOwned(owned)
-    } else {
-        Item::Native(item)
     }
 }
 
@@ -663,13 +670,18 @@ fn tool_result_file_supported(file: &FilePart) -> bool {
     media::is_image(&file.media_type) || file.media_type == "application/pdf"
 }
 
+/// Rebuilds an assistant turn from normalized parts. A turn another known model
+/// produced (`switched`) has no reasoning state this model can use, so its
+/// function calls go without provider item IDs instead of failing.
 fn normalized_assistant<'a>(
     parts: &'a [AssistantPart],
+    switched: bool,
     output: &mut Vec<Item<'a>>,
     warnings: &mut Vec<String>,
     loaded: &dyn Fn(&str) -> bool,
 ) -> Result<(), ModelError> {
-    if parts.iter().any(|part| matches!(part, AssistantPart::ToolCall(_)))
+    if !switched
+        && parts.iter().any(|part| matches!(part, AssistantPart::ToolCall(_)))
         && parts.iter().any(|part| matches!(part, AssistantPart::Custom(custom) if matches!(custom.kind.as_str(), "openai.responses.reasoning_continuation" | "azure.openai.responses.reasoning_continuation")))
     {
         return Err(ModelError::replay("Responses tool continuation requires valid native reasoning state"));
@@ -696,7 +708,7 @@ fn normalized_assistant<'a>(
                     call_id: &call.id,
                     name: &call.name,
                     arguments: arguments(call),
-                    id: call.provider_item_id.as_deref(),
+                    id: call.provider_item_id.as_deref().filter(|_| !switched),
                     namespace: call_namespace(call, loaded),
                 }));
             }

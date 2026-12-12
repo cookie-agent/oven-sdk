@@ -37,21 +37,45 @@ blocks can cross those boundaries; differing provenance is not itself a reason
 to reconstruct them. This is not a promise of arbitrary protocol conversion:
 unknown custom codecs and blocks need explicit target support.
 
-Encrypted reasoning requires equal, known source and target **effective wire
-model IDs**, plus support for that format. This includes Responses
-`encrypted_content`, redacted Messages/Converse blocks, and Gemini/Vertex
-`thoughtSignature`. Signed visible Messages/Converse thinking is distinct from
-encrypted state. Safe filtering preserves portable siblings in a mixed artifact
+Responses `encrypted_content` and Gemini/Vertex `thoughtSignature` replay only
+to the model that produced them: equal, known source and target **effective
+wire model IDs**, plus support for that format. Messages and Converse thinking,
+signed or redacted, goes back unchanged after a known model switch, because
+Anthropic documents that the API drops the blocks the new model cannot read;
+redacted blocks still need a known source wire model and, on Converse, explicit
+target support. Safe filtering preserves portable siblings in a mixed artifact
 when the format permits separation. Integrity and normalized-content validation
 still apply before replay eligibility is evaluated.
 
-Ordinary text/tool history can reconstruct when native data is unavailable.
-Required opaque continuation state cannot silently disappear: its absence,
-corruption, or ineligibility fails closed. Evidence of a required continuation
-is not an ordinary integrity fingerprint; a fingerprint or tool call alone does
-not make a turn require encrypted state. Legacy data without required-state
-evidence remains best-effort, not recoverable by inventing that evidence or
-native payloads. Missing source wire identity does not establish model equality.
+Switching models mid-conversation always works, including mid tool loop. When
+a turn's artifact records a source wire model that differs from the target,
+state the target cannot use is dropped and the turn is rebuilt in a form the
+target's API documents as valid:
+
+- Responses: the turn's reasoning items are dropped, and its messages and
+  function calls are sent without provider item IDs (`call_id` only), so no
+  item asks for a reasoning item it was paired with.
+- Messages: thinking stays; with no target reasoning support the turn keeps
+  its text and `tool_use` blocks.
+- Converse: when any of the turn's reasoning is ineligible, all of it is
+  dropped rather than part of it.
+- generateContent: signatures are stripped, server-tool parts that need them
+  are dropped, and on targets that validate signatures the first function call
+  of a current-turn tool turn carries Google's documented
+  `skip_thought_signature_validator`.
+
+The same applies when another provider's artifact cannot be decoded: the turn
+is reconstructed from normalized content under the same rules. Each such turn
+adds a warning.
+
+For the same model, or when the source model is unknown, required opaque
+continuation state cannot silently disappear: its absence, corruption, or
+ineligibility fails closed. Evidence of a required continuation is not an
+ordinary integrity fingerprint; a fingerprint or tool call alone does not make
+a turn require encrypted state. Legacy data without required-state evidence
+remains best-effort, not recoverable by inventing that evidence or native
+payloads. Missing source wire identity does not establish model equality, and
+does not establish a switch either.
 
 SDK capture records the actual request model ID. Applications constructing or
 restoring artifacts must preserve known source wire identity rather than

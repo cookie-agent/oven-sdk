@@ -284,7 +284,9 @@ async fn encrypted_reasoning_requires_equal_known_wire_id_and_preserves_standard
         assert_eq!(body["input"][0]["content"][0]["text"], "portable");
         assert_eq!(body.to_string().contains("opaque"), encrypted);
         if enabled {
-            assert_eq!(body["input"][0]["id"], "msg");
+            // A turn from another model is rebuilt without provider item IDs.
+            let switched = known_source && target_id != "model";
+            assert_eq!(body["input"][0].get("id").is_none(), switched);
         }
     }
 }

@@ -177,13 +177,15 @@ and truncation failures never fabricate success.
 Native replay uses only the current `oven.bedrock.converse.assistant.v2` private
 format. Standard supported text, tool-use, and signed visible reasoning blocks
 are not restricted by origin provider, model, endpoint, header, region, or
-resource fingerprint. Redacted encrypted reasoning requires equal known
-effective wire model IDs and explicit target support. Signed and redacted
-reasoning are not interchangeable. Extra, malformed, or ambiguous unions fail
+resource fingerprint. Redacted encrypted reasoning requires a known source
+wire model and explicit target support; after a model switch it goes back
+unchanged, as Anthropic documents for Claude. Signed and redacted reasoning are
+not interchangeable. Extra, malformed, or ambiguous unions fail
 validation, and unknown custom codecs are not guessed.
 
-Portable siblings survive safe filtering, but a required tool continuation
-cannot silently lose native reasoning. Ordinary text/tool history may normalize
+Portable siblings survive safe filtering. A tool turn another known model
+produced drops all of its reasoning when any of it is ineligible for the
+target; otherwise a tool continuation cannot silently lose native reasoning. Ordinary text/tool history may normalize
 when native data is unavailable. Earlier scope-less and `assistant.scoped.v1`
 formats are not decoded. See the
 [core replay policy](../oven-sdk/README.md#native-replay-policy); matching wire
@@ -260,7 +262,7 @@ Intentional divergences:
   creates a synthetic `json` tool.
 - Signed/redacted reasoning is replay-only authoritative state. Signed visible
   blocks and encrypted redacted blocks have distinct eligibility; only the
-  latter requires equal known effective wire model IDs.
+  latter requires a known source wire model and target support.
 
 Normalization differences:
 

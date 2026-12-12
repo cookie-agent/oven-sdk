@@ -79,7 +79,10 @@ and
 Standard supported replay blocks are not restricted by origin provider, model,
 endpoint, header, or deployment fingerprints. Only explicitly supported formats
 are decoded; this is not a promise to translate arbitrary OpenAI or custom
-reasoning codecs. Integrity and continuation requirements remain mandatory;
-see the [core replay policy](../oven-sdk/README.md#native-replay-policy).
+reasoning codecs. Integrity and continuation requirements remain mandatory
+for the same model; after a switch to another model, a turn whose encrypted
+reasoning is excluded drops its reasoning items and sends its messages and
+function calls without provider item IDs. See the
+[core replay policy](../oven-sdk/README.md#native-replay-policy).
 Raw secrets never appear in diagnostics or debug output. Legacy v1 private
 replay payloads are not decoded.

@@ -4,6 +4,7 @@
 //! Registry-free standardized Open Responses HTTP/SSE adapter.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
@@ -710,7 +711,10 @@ fn encode_request(
                     },
                 };
                 if let Some(items) = replayed {
-                    input.extend(items.into_iter().map(body::Item::Native));
+                    input.extend(items.into_iter().map(|item| match item {
+                        Cow::Borrowed(item) => body::Item::Native(item),
+                        Cow::Owned(item) => body::Item::NativeOwned(item),
+                    }));
                 } else {
                     replay.decisions.push(ReplayDecision {
                         history_index,

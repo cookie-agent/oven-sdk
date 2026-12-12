@@ -118,9 +118,12 @@ behavior.
   parts are not guessed. `thoughtSignature` carries opaque encrypted state and
   requires equal known effective wire model IDs, derived from the actual
   resource rather than a local declaration alias. Portable siblings remain when
-  safe to separate; required native tool continuations fail closed if that state
-  is missing or excluded. There is no legacy decoder or invented signature
-  recovery. See the [core replay policy](../oven-sdk/README.md#native-replay-policy).
+  safe to separate. For the same model, required native tool continuations fail
+  closed if that state is missing or excluded. A turn another known model
+  produced replays without its signatures and server-tool parts; with
+  `current_turn_signature_sentinel`, the first function call of a current-turn
+  tool turn carries Google's documented `skip_thought_signature_validator`.
+  There is no legacy decoder or invented signature recovery. See the [core replay policy](../oven-sdk/README.md#native-replay-policy).
 - Provider-native compaction is unsupported. A model declaration claiming
   `CompactionCapability::Native` is rejected during construction.
 - Every successful stream ends in exactly one `Finish`; EOF is not success.

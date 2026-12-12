@@ -223,3 +223,113 @@ async fn non_streaming_capture_preserves_the_required_signature_witness() {
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
+
+fn gemini_model(server: &MockServer, wire_model: &str) -> GoogleVertexModel {
+    let mut config = support::full_config(
+        &server.uri(),
+        "label",
+        GoogleVertexResource::PublisherModel {
+            publisher: "google".into(),
+            model: wire_model.into(),
+        },
+        false,
+    );
+    config.model.capabilities.replay.capability = ReplayCapability::Required;
+    GoogleVertexModel::new(config).unwrap()
+}
+
+/// The model parts and replay decision sent for `request` to `wire_model`.
+async fn sent(
+    wire_model: &str,
+    request: Request,
+) -> (serde_json::Value, oven_sdk::ReplayDisposition) {
+    let server = MockServer::start().await;
+    let body = format!(
+        "data: {}\n\n",
+        json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]})
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let result = gemini_model(&server, wire_model)
+        .complete(request, AbortSignal::default())
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    (
+        body["contents"][0]["parts"].clone(),
+        result.request.replay.decisions[0].disposition.clone(),
+    )
+}
+
+#[tokio::test]
+async fn tool_turn_from_another_model_replays_with_the_documented_sentinel_in_the_current_turn() {
+    let server = MockServer::start().await;
+    let body = format!(
+        "data: {}\n\n",
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"call","name":"lookup","args":{}},"thoughtSignature":"source-signature"}]},"finishReason":"STOP"}]})
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let turn = gemini_model(&server, "gemini-source")
+        .complete(Request::new(vec![]), AbortSignal::default())
+        .await
+        .unwrap()
+        .turn;
+    let call = json!({"id":"call","name":"lookup","args":{}});
+
+    let (parts, disposition) = sent("gemini-target", history(turn.clone())).await;
+    assert_eq!(disposition, oven_sdk::ReplayDisposition::Replayed);
+    assert_eq!(
+        parts,
+        json!([{"functionCall":call,"thoughtSignature":"skip_thought_signature_validator"}])
+    );
+
+    let mut older = history(turn.clone());
+    older.history.push(HistoryTurn::user(UserMessage::new(vec![
+        oven_sdk::InputPart::Text(oven_sdk::TextPart::new("next turn")),
+    ])));
+    let (parts, _) = sent("gemini-target", older).await;
+    assert_eq!(parts, json!([{"functionCall":call}]));
+
+    let (parts, _) = sent("gemini-source", history(turn)).await;
+    assert_eq!(
+        parts,
+        json!([{"functionCall":call,"thoughtSignature":"source-signature"}])
+    );
+}
+
+#[tokio::test]
+async fn tool_loop_from_another_provider_is_rebuilt_with_the_documented_sentinel() {
+    let scope = oven_sdk::NativeContextScope::new(
+        oven_sdk::ProviderId::new("openai"),
+        oven_sdk::ModelId::new("gpt-6.2-sol"),
+        oven_sdk::ResourceId::new("openai-resource").unwrap(),
+    )
+    .unwrap();
+    let mut finish = oven_sdk::Finish::new(Default::default(), oven_sdk::FinishReason::ToolCalls);
+    finish.native_replay = Some(
+        NativeReplayArtifact::capture(
+            oven_sdk::AdapterId::new("oven.openai.responses"),
+            scope,
+            json!({"format":"oven.openai.responses.output.v1","output":[]}),
+        )
+        .unwrap(),
+    );
+    let turn = CompletedTurn::new(
+        oven_sdk::AssistantMessage::new(vec![
+            AssistantPart::Reasoning(oven_sdk::ReasoningPart::new("summary")),
+            AssistantPart::ToolCall(oven_sdk::ToolCallPart::new("call", "lookup", json!({}))),
+        ]),
+        finish,
+    );
+    let (parts, _) = sent("gemini-target", history(turn)).await;
+    assert_eq!(
+        parts,
+        json!([{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"skip_thought_signature_validator"}])
+    );
+}
