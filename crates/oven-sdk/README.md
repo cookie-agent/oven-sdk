@@ -88,3 +88,12 @@ reasoning after an HTTP 400, and no live acceptance or cache-hit guarantee.
 their own exact scope checks; cache resource/policy constraints also remain
 separate from ordinary block replay. These source-tree changes do not describe
 the historical 0.4.0 release's replay policy.
+
+A Responses turn the server compacted in the stream carries `compaction` items
+in its replay. They replay to the same model only, and a Responses request
+then starts at the latest one (see the OpenAI crate). `replay::latest_responses_compaction`
+finds that item in a validated turn, and `replay::responses_compaction_window`
+records it, in the turn's adapter and scope, for a caller that keeps it beside
+a checkpoint; `replay::is_responses_compaction_window` tells such a record
+apart. The record is not request input: the turn that carries the item
+replays it.

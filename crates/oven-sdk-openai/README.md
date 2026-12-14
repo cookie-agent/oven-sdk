@@ -113,6 +113,15 @@ native replay and replayed to the same model only; another model replays the
 turn without them. There is no standalone compact call, so the model declares
 compaction unsupported.
 
+The latest replayed compaction item stands for everything before it, so a
+request starts there, as OpenAI's compaction guide allows for stateless
+requests ("you can drop items that came before the most recent compaction
+item"). Before it stay only developer messages (the request's instructions),
+deferred tool loads, and the items of the first
+`OpenAiResponsesOptions.compaction_kept_turns` history turns, for context a
+caller pins as user turns. The request carries no `previous_response_id`, which
+the guide says must not be pruned.
+
 `OpenAiResponsesSettings.wire_profile = ChatGptTokenSharing` targets OpenAI's
 Sign in with ChatGPT token sharing on `api.openai.com/v1`. It drops the fields
 that route refuses: `max_output_tokens` silently, and `temperature`, `top_p`,

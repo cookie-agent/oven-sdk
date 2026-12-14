@@ -255,6 +255,7 @@ fn responses_options() -> OpenAiResponsesOptions {
             prewarm: None,
         }),
         compact_threshold: None,
+        compaction_kept_turns: None,
     }
 }
 

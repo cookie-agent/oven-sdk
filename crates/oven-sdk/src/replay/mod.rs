@@ -124,6 +124,59 @@ pub fn model_switched(artifact: &NativeReplayArtifact, target: &ModelId) -> bool
         .is_some_and(|source| source != target)
 }
 
+/// The `format` of a [`responses_compaction_window`] payload.
+pub const RESPONSES_COMPACTION_WINDOW_FORMAT: &str =
+    "oven.openai.responses.in_stream_compaction.v1";
+
+/// The latest server-side `compaction` item a validated Responses turn
+/// carries: the item the server streamed when it compacted the request's
+/// input, which stands for everything before it on the same model.
+#[must_use]
+pub fn latest_responses_compaction<'a>(
+    artifact: &'a NativeReplayArtifact,
+    normalized: &[AssistantPart],
+) -> Option<&'a JsonValue> {
+    responses_items(artifact, normalized)?
+        .iter()
+        .rev()
+        .find(|item| {
+            item_type(item) == Some(crate::provider_support::RESPONSES_COMPACTION_ITEM_TYPE)
+        })
+}
+
+/// A record of the latest `compaction` item of a validated Responses turn, in
+/// the turn's adapter and scope, for a caller that keeps it as the native
+/// window of a checkpoint over what the compacting request saw.
+///
+/// The window is a record, not request input: the turn that carries the item
+/// replays it to the same model, where the request sends only the latest
+/// compaction item and what follows it. A request on a model that compacts in
+/// the stream declares no native context, so it would refuse the window.
+#[must_use]
+pub fn responses_compaction_window(
+    artifact: &NativeReplayArtifact,
+    normalized: &[AssistantPart],
+) -> Option<crate::NativeContextWindow> {
+    let item = latest_responses_compaction(artifact, normalized)?;
+    crate::NativeContextWindow::new(
+        artifact.adapter_id().clone(),
+        artifact.scope().clone(),
+        serde_json::json!({
+            "format": RESPONSES_COMPACTION_WINDOW_FORMAT,
+            "item": item,
+        }),
+    )
+    .ok()
+}
+
+/// Whether `window` is a [`responses_compaction_window`]: a record whose item
+/// a replayed turn carries, never sent as native context.
+#[must_use]
+pub fn is_responses_compaction_window(window: &crate::NativeContextWindow) -> bool {
+    window.payload().get("format").and_then(JsonValue::as_str)
+        == Some(RESPONSES_COMPACTION_WINDOW_FORMAT)
+}
+
 /// Filters encrypted reasoning only after source integrity/semantic validation.
 ///
 /// Encrypted reasoning is replayed only to the model that produced it. When it

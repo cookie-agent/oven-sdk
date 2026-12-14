@@ -58,6 +58,12 @@ pub struct OpenAiResponsesOptions {
     /// [`OpenAiResponsesCompaction::InStream`](crate::OpenAiResponsesCompaction::InStream).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_threshold: Option<u64>,
+    /// History turns at the start of the request that stay in place when
+    /// replay starts at a server-side `compaction` item, such as context the
+    /// caller pins as user turns. Developer messages always stay. Requests
+    /// send the latest replayed compaction item, what follows it, and these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_kept_turns: Option<usize>,
 }
 
 /// OpenAI prompt-cache retention policy.

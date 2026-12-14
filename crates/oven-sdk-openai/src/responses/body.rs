@@ -209,6 +209,20 @@ impl Item<'_> {
         Item::Typed(TypedItem::Message { role, content })
     }
 
+    /// Whether the item instructs rather than converses: a developer message
+    /// or a deferred tool load.
+    pub(crate) fn is_developer(&self) -> bool {
+        matches!(
+            self,
+            Self::Typed(
+                TypedItem::Message {
+                    role: "developer",
+                    ..
+                } | TypedItem::AdditionalTools { .. }
+            )
+        )
+    }
+
     pub(crate) fn size_hint(&self) -> usize {
         match self {
             Self::Native(value) => json_size_hint(value),

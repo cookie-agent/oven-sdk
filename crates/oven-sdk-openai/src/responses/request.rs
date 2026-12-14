@@ -7,7 +7,7 @@ use oven_sdk::{
     ErrorStage, FilePart, FileSource, HistoryTurn, InputPart, JsonValue, LanguageModelDescriptor,
     ModelCapabilities, ModelError, NativeContextScope, ReplayDecision, ReplayDisposition,
     ReplayOutcome, ReplayPolicy, Request, ResponseFormat, ToolCallPart, ToolChoice, ToolContent,
-    ToolDefinition, ToolResultPart,
+    ToolDefinition, ToolResultPart, provider_support::RESPONSES_COMPACTION_ITEM_TYPE,
 };
 
 /// Metadata key of the namespace a streamed call to a loaded tool came back in.
@@ -140,7 +140,13 @@ pub(crate) fn encode_request(
     profile: OpenAiResponsesWireProfile,
     compaction: OpenAiResponsesCompaction,
 ) -> Result<Encoded, ModelError> {
-    let (input, replay_outcome, mut warnings) = encode_input(request, descriptor, scope, policy)?;
+    let (input, replay_outcome, mut warnings) = encode_input(
+        request,
+        descriptor,
+        scope,
+        policy,
+        options.compaction_kept_turns.unwrap_or(0),
+    )?;
     let context_management = match (options.compact_threshold, compaction) {
         (Some(threshold), OpenAiResponsesCompaction::InStream) => Some([body::ContextManagement {
             kind: "compaction",
@@ -248,7 +254,7 @@ pub(crate) fn encode_compaction_request(
     policy: ReplayPolicy,
     profile: OpenAiResponsesWireProfile,
 ) -> Result<Encoded, ModelError> {
-    let (input, replay, warnings) = encode_input(&request.request, descriptor, scope, policy)?;
+    let (input, replay, warnings) = encode_input(&request.request, descriptor, scope, policy, 0)?;
     let size_hint = input.iter().map(Item::size_hint).sum::<usize>();
     let sharing = profile == OpenAiResponsesWireProfile::ChatGptTokenSharing;
     let body = body::CompactionBody {
@@ -275,11 +281,20 @@ pub(crate) fn encode_compaction_request(
 
 type EncodedInput<'a> = (Vec<Item<'a>>, ReplayOutcome, Vec<String>);
 
+/// The input of `request`: its native context, then its history.
+///
+/// A replayed server-side `compaction` item stands for everything before
+/// it on its model, so the input starts at the latest one, as OpenAI's
+/// compaction guide allows for stateless requests ("you can drop items that
+/// came before the most recent compaction item"). What stays before it is
+/// the request's instructions, developer messages and deferred tool loads,
+/// and the items of its first `kept_turns` history turns.
 fn encode_input<'a>(
     request: &'a Request,
     descriptor: &LanguageModelDescriptor,
     _scope: &NativeContextScope,
     policy: ReplayPolicy,
+    kept_turns: usize,
 ) -> Result<EncodedInput<'a>, ModelError> {
     let mut input = request
         .native_context
@@ -290,6 +305,9 @@ fn encode_input<'a>(
         .iter()
         .map(Item::Native)
         .collect::<Vec<_>>();
+    let native_len = input.len();
+    let mut kept_end = native_len;
+    let mut latest_compaction = None;
     let mut replay_outcome = ReplayOutcome::default();
     let mut warnings = Vec::new();
     let deferred = DeferredTools::of(request);
@@ -411,7 +429,14 @@ fn encode_input<'a>(
                     });
                 }
                 if let Some(items) = replayed {
-                    input.extend(items.into_iter().map(|item| native_item(item, &loaded)));
+                    for item in items {
+                        if item.get("type").and_then(JsonValue::as_str)
+                            == Some(RESPONSES_COMPACTION_ITEM_TYPE)
+                        {
+                            latest_compaction = Some(input.len());
+                        }
+                        input.push(native_item(item, &loaded));
+                    }
                 } else {
                     if policy != ReplayPolicy::Never {
                         replay_outcome.decisions.push(ReplayDecision {
@@ -434,6 +459,18 @@ fn encode_input<'a>(
                 }
             }
         }
+        if history_index < kept_turns {
+            kept_end = input.len();
+        }
+    }
+    if let Some(start) = latest_compaction {
+        let mut index = 0;
+        input.retain(|item| {
+            let keep =
+                index >= start || (native_len..kept_end).contains(&index) || item.is_developer();
+            index += 1;
+            keep
+        });
     }
     Ok((input, replay_outcome, warnings))
 }
