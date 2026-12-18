@@ -439,3 +439,29 @@ async fn in_band_error_preserves_http_response_headers() {
     }
     panic!("missing in-band error");
 }
+
+#[tokio::test]
+async fn in_band_error_during_open_tool_call_keeps_the_provider_error() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}\n\n"
+    );
+    common::mount(&server, "/chat/completions", body.into()).await;
+    let mut response = common::official_chat(&server, "gpt-4o-mini")
+        .stream(Request::new(Vec::new()), AbortSignal::default())
+        .await
+        .unwrap();
+    while let Some(item) = response.stream.next().await {
+        match item {
+            Ok(StreamPart::ToolCall { .. }) => panic!("an unfinished call must not be emitted"),
+            Ok(_) => {}
+            Err(error) => {
+                assert_eq!(error.kind, ModelErrorKind::RateLimited, "{error:?}");
+                assert!(error.retryable);
+                return;
+            }
+        }
+    }
+    panic!("missing stream error");
+}

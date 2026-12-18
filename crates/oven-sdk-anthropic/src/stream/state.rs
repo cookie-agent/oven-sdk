@@ -614,14 +614,6 @@ impl State {
                         Block::Custom => {}
                     }
                 }
-                if interrupted_tool {
-                    self.done = true;
-                    return Err(ModelError::invalid_response(
-                        "Anthropic error interrupted an open tool block",
-                    )
-                    .with_stage(ErrorStage::StreamEvent)
-                    .with_bytes_received(bytes));
-                }
                 let error = classify_error_for(
                     self.protocol,
                     if value.pointer("/error/type").and_then(JsonValue::as_str)
@@ -637,6 +629,13 @@ impl State {
                     bytes,
                     &HeaderMap::new(),
                 );
+                if interrupted_tool {
+                    // The tool block never finished, so it cannot be emitted;
+                    // end the stream with the provider's own error so its
+                    // retry class survives.
+                    self.done = true;
+                    return Err(error);
+                }
                 parts.push(StreamPart::Error { error });
                 let mut finish = Finish::new(self.usage.clone(), FinishReason::Error);
                 finish.response_metadata = self.response_metadata.clone();

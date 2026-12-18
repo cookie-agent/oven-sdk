@@ -1468,10 +1468,9 @@ impl CohereState {
         queue: &mut VecDeque<StreamItem>,
     ) -> Result<(), ModelError> {
         if self.tools.values().any(|state| state.open) {
-            return Err(
-                ModelError::invalid_response("Cohere error interrupted an open tool call")
-                    .with_stage(ErrorStage::StreamEvent),
-            );
+            // The call never finished, so it cannot be emitted; end the
+            // stream with the provider's own error so its retry class survives.
+            return Err(error);
         }
         self.close_tool_plan(queue);
         for (index, state) in &mut self.contents {

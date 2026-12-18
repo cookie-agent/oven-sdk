@@ -661,11 +661,9 @@ impl State {
         parts: &mut Vec<StreamPart>,
     ) -> Result<(), ModelError> {
         if !self.tools.is_empty() {
-            return Err(ModelError::invalid_response(
-                "OpenAI Chat error interrupted an open tool call",
-            )
-            .with_stage(ErrorStage::StreamEvent)
-            .with_bytes_received(error.diagnostics.bytes_received));
+            // The call never finished, so it cannot be emitted; end the
+            // stream with the provider's own error so its retry class survives.
+            return Err(error);
         }
         self.close_reasoning(parts);
         if self.text_open {

@@ -622,3 +622,36 @@ async fn in_band_error_preserves_http_response_headers() {
     }
     panic!("missing in-band error");
 }
+
+#[tokio::test]
+async fn in_band_error_during_open_function_call_keeps_the_provider_error() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"command\\\":\\\"ls\"}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"An error occurred while processing your request.\"}}}\n\n"
+    );
+    common::mount(&server, "/responses", body.into()).await;
+    let mut response = common::official_responses(&server, "gpt-5-mini")
+        .stream(Request::new(Vec::new()), AbortSignal::default())
+        .await
+        .unwrap();
+    while let Some(item) = response.stream.next().await {
+        match item {
+            Ok(StreamPart::ToolCall { .. }) => panic!("an unfinished call must not be emitted"),
+            Ok(_) => {}
+            Err(error) => {
+                assert!(error.retryable, "{error:?}");
+                assert_eq!(error.kind, ModelErrorKind::Provider);
+                assert_eq!(
+                    error.diagnostics.vendor_code.as_deref(),
+                    Some("server_error")
+                );
+                assert!(error.diagnostics.bytes_received > 0);
+                return;
+            }
+        }
+    }
+    panic!("missing stream error");
+}

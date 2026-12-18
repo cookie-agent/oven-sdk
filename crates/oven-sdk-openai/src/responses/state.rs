@@ -705,11 +705,9 @@ impl State {
         parts: &mut Vec<StreamPart>,
     ) -> Result<(), ModelError> {
         if self.functions.values().any(|function| !function.finalized) {
-            return Err(ModelError::invalid_response(
-                "Responses error interrupted an open function call",
-            )
-            .with_stage(ErrorStage::StreamEvent)
-            .with_bytes_received(error.diagnostics.bytes_received));
+            // The call never finished, so it cannot be emitted; end the
+            // stream with the provider's own error so its retry class survives.
+            return Err(error);
         }
         self.close_all(parts);
         parts.push(StreamPart::Error { error });

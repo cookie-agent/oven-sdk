@@ -2155,21 +2155,32 @@ impl State {
                 bytes,
             ));
         }
-        if self
-            .items
-            .values()
-            .any(|item| item.kind == "function_call" && !item.done)
-        {
-            return Err(event_error(
-                "response.failed interrupted an open function call",
-                bytes,
-            ));
-        }
         let response = value
             .get("response")
             .ok_or_else(|| event_error("response.failed is missing response", bytes))?;
         if response.get("status").and_then(JsonValue::as_str) != Some("failed") {
             return Err(event_error("response.failed requires failed status", bytes));
+        }
+        if self
+            .items
+            .values()
+            .any(|item| item.kind == "function_call" && !item.done)
+        {
+            // The call never finished, so it cannot be emitted; end the
+            // stream with the provider's own error so its retry class
+            // survives.
+            if let Some(error) = self.stream_error.take() {
+                return Err(error);
+            }
+            let error_value = response.get("error").cloned().unwrap_or(JsonValue::Null);
+            return Err(classify_error(
+                None,
+                error_value.to_string().as_bytes(),
+                None,
+                ErrorStage::StreamEvent,
+                bytes,
+                &HeaderMap::new(),
+            ));
         }
         if self.stream_error.is_none() {
             let error_value = response.get("error").cloned().unwrap_or(JsonValue::Null);
