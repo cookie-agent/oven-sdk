@@ -31,6 +31,22 @@ pub fn classify_error(
         .and_then(JsonValue::as_str)
         .unwrap_or("Google Gemini request failed");
     let lower = format!("{code} {provider_message}").to_lowercase();
+    let retry_after = parse_retry_after(headers, &[]).or_else(|| {
+        let details = value.pointer("/error/details")?.as_array()?;
+        details.iter().find_map(|detail| {
+            if detail.get("@type")? != "type.googleapis.com/google.rpc.RetryInfo" {
+                return None;
+            }
+            let seconds = detail.get("retryDelay")?.as_str()?.strip_suffix('s')?;
+            if seconds
+                .split('.')
+                .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+            std::time::Duration::try_from_secs_f64(seconds.parse().ok()?).ok()
+        })
+    });
     let mut error = if status == 401 || lower.contains("unauthenticated") {
         ModelError::new(ModelErrorKind::Auth, "Google Gemini authentication failed")
     } else if status == 403 || lower.contains("permission_denied") {
@@ -56,6 +72,8 @@ pub fn classify_error(
             ModelErrorKind::ContextLength,
             "Google Gemini context limit exceeded",
         )
+    } else if status == 429 && code == "RESOURCE_EXHAUSTED" && retry_after.is_some() {
+        ModelError::rate_limited("Google Gemini rate limited the request")
     } else if status == 429 && (lower.contains("quota") || lower.contains("resource_exhausted")) {
         ModelError::new(ModelErrorKind::Quota, "Google Gemini quota exhausted")
     } else if status == 429 {
@@ -80,7 +98,7 @@ pub fn classify_error(
     if let Some(request_id) = request_id.and_then(|value| safe_identifier(&value)) {
         error = error.with_request_id(request_id);
     }
-    if let Some(delay) = parse_retry_after(headers, &[]) {
+    if let Some(delay) = retry_after {
         error = error.with_retry_after(delay);
     }
     if let Some(body) = sanitize_error_body(body, bytes, stage) {
