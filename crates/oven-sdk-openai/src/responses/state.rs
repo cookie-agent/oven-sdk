@@ -58,7 +58,7 @@ struct FunctionState {
     arguments: String,
     expected: Option<String>,
     started: bool,
-    finalized: bool,
+    finalized: Option<ToolCallPart>,
 }
 
 pub(crate) struct State {
@@ -293,6 +293,7 @@ impl State {
         self.validate_streamed_item(output_index, &item, bytes)?;
         match item.get("type").and_then(JsonValue::as_str) {
             Some("function_call") => {
+                validate_function_status(&item, bytes)?;
                 let item_id = required_function_field(&item, "id", bytes)?;
                 let call_id = required_function_field(&item, "call_id", bytes)?;
                 let name = required_function_field(&item, "name", bytes)?;
@@ -358,8 +359,9 @@ impl State {
                         JsonValue::String(namespace.to_owned()),
                     )]));
                 }
-                parts.push(StreamPart::ToolCall { tool_call: call });
-                function.finalized = true;
+                // A terminal item can still declare the call incomplete.
+                // Only publish executable calls once both statuses are known.
+                function.finalized = Some(call);
                 self.client_calls = true;
             }
             Some("message") => self.finish_message(output_index, &item, parts),
@@ -429,11 +431,14 @@ impl State {
             }
         }
         self.close_all(parts);
-        if self.functions.values().any(|function| !function.finalized) {
-            return Err(invalid_finalize(
-                "Responses terminal event arrived before a function item was finalized",
-                bytes,
-            ));
+        for function in self.functions.values_mut() {
+            let tool_call = function.finalized.take().ok_or_else(|| {
+                invalid_finalize(
+                    "Responses terminal event arrived before a function item was finalized",
+                    bytes,
+                )
+            })?;
+            parts.push(StreamPart::ToolCall { tool_call });
         }
         if let Some(usage) = response.get("usage").filter(|value| !value.is_null()) {
             self.usage = usage_from(usage, bytes)?;
@@ -704,8 +709,8 @@ impl State {
         error: ModelError,
         parts: &mut Vec<StreamPart>,
     ) -> Result<(), ModelError> {
-        if self.functions.values().any(|function| !function.finalized) {
-            // The call never finished, so it cannot be emitted; end the
+        if !self.functions.is_empty() {
+            // The call was never confirmed, so it cannot be emitted; end the
             // stream with the provider's own error so its retry class survives.
             return Err(error);
         }
@@ -1019,6 +1024,19 @@ fn validate_optional_string(
     Ok(())
 }
 
+fn validate_function_status(item: &JsonValue, bytes: u64) -> Result<(), ModelError> {
+    if item
+        .get("status")
+        .is_some_and(|status| status != "completed")
+    {
+        return Err(invalid_finalize(
+            "Responses function call did not complete",
+            bytes,
+        ));
+    }
+    Ok(())
+}
+
 fn validate_finalized_item(
     finalized: &JsonValue,
     authoritative: &JsonValue,
@@ -1046,6 +1064,7 @@ fn validate_finalized_item(
             )
         }
         Some("function_call") => {
+            validate_function_status(authoritative, bytes)?;
             selected_item(finalized, &["type", "id", "call_id", "name", "arguments"])
                 == selected_item(
                     authoritative,
