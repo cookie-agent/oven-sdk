@@ -43,6 +43,7 @@ impl DeltaEvent<'_> {
             && matches!(
                 self.kind.as_ref(),
                 "response.output_text.delta"
+                    | "response.refusal.delta"
                     | "response.reasoning_summary_text.delta"
                     | "response.reasoning_text.delta"
                     | "response.function_call_arguments.delta"
@@ -135,7 +136,7 @@ impl State {
         self.ensure_unfinalized(output_index, bytes)?;
         let delta = event.delta.unwrap_or_default();
         match event.kind.as_ref() {
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
                 let content_index = event.content_index.unwrap_or(0);
                 self.patch_text(output_index, content_index, &delta, bytes)?;
                 self.text_deltas.insert((output_index, content_index));
@@ -210,6 +211,7 @@ impl State {
                 Ok(())
             }
             "response.output_text.delta"
+            | "response.refusal.delta"
             | "response.reasoning_summary_text.delta"
             | "response.reasoning_text.delta"
             | "response.function_call_arguments.delta" => {
@@ -238,9 +240,10 @@ impl State {
             "response.output_item.done" => {
                 let output_index = output_index(&value, bytes)?;
                 self.ensure_unfinalized(output_index, bytes)?;
-                let item = value.get_mut("item").map(JsonValue::take).ok_or_else(|| {
+                let mut item = value.get_mut("item").map(JsonValue::take).ok_or_else(|| {
                     invalid_event("Responses item-done event is missing item", bytes)
                 })?;
+                normalize_refusals(&mut item);
                 self.finish_item(output_index, item, parts, bytes)
             }
             "response.completed" => self.finish_response(value, None, parts, bytes),
@@ -261,7 +264,6 @@ impl State {
             | "response.reasoning_text.done"
             | "response.content_part.added"
             | "response.content_part.done"
-            | "response.refusal.delta"
             | "response.refusal.done"
             | "response.queued" => Ok(()),
             _ => Ok(()),
@@ -418,6 +420,7 @@ impl State {
         }
         for (index, mut item) in output.into_iter().enumerate() {
             let output_index = index as u64;
+            normalize_refusals(&mut item);
             if item.get("type").and_then(JsonValue::as_str) == Some("function_call") {
                 self.normalize_function_id(output_index, &mut item);
             }
@@ -1022,6 +1025,22 @@ fn validate_optional_string(
         ));
     }
     Ok(())
+}
+
+// Both item-done and terminal messages must match the text deltas, and
+// the replay codec expects ordinary output text in assistant history.
+fn normalize_refusals(item: &mut JsonValue) {
+    if item.get("type").and_then(JsonValue::as_str) == Some("message")
+        && let Some(content) = item.get_mut("content").and_then(JsonValue::as_array_mut)
+    {
+        for part in content {
+            if part.get("type").and_then(JsonValue::as_str) == Some("refusal")
+                && let Some(JsonValue::String(text)) = part.get_mut("refusal")
+            {
+                *part = serde_json::json!({"type":"output_text","text":std::mem::take(text)});
+            }
+        }
+    }
 }
 
 fn validate_function_status(item: &JsonValue, bytes: u64) -> Result<(), ModelError> {
